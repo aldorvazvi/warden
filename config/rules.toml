@@ -1,0 +1,481 @@
+schema_version = 1
+
+[common]
+bidi_chars = [
+  "\u202a",
+  "\u202b",
+  "\u202c",
+  "\u202d",
+  "\u202e",
+  "\u2066",
+  "\u2067",
+  "\u2068",
+  "\u2069",
+  "\u200e",
+  "\u200f",
+]
+
+executable_extensions = [
+  ".app",
+  ".command",
+  ".sh",
+  ".zsh",
+  ".bash",
+  ".ksh",
+  ".csh",
+  ".exe",
+  ".dll",
+  ".bat",
+  ".cmd",
+  ".com",
+  ".scr",
+  ".pif",
+  ".msi",
+  ".vbs",
+  ".vbe",
+  ".js",
+  ".jse",
+  ".wsf",
+  ".wsh",
+  ".ps1",
+  ".hta",
+  ".jar",
+  ".dmg",
+  ".pkg",
+  ".mpkg",
+  ".dylib",
+  ".so",
+  ".elf",
+  ".bin",
+  ".py",
+  ".rb",
+  ".pl",
+  ".php",
+  ".scpt",
+  ".applescript",
+  ".workflow",
+]
+
+non_exec_document_or_media_exts = [
+  ".pdf",
+  ".epub",
+  ".mobi",
+  ".azw3",
+  ".djvu",
+  ".txt",
+  ".md",
+  ".csv",
+  ".json",
+  ".xml",
+  ".rtf",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".ppt",
+  ".pptx",
+  ".odt",
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".gif",
+  ".webp",
+  ".bmp",
+  ".tiff",
+  ".heic",
+  ".svg",
+  ".mp3",
+  ".flac",
+  ".wav",
+  ".ogg",
+  ".m4a",
+  ".aac",
+  ".opus",
+  ".aiff",
+  ".mp4",
+  ".mkv",
+  ".mov",
+  ".webm",
+  ".avi",
+  ".m4v",
+  ".wmv",
+  ".flv",
+  ".zip",
+  ".rar",
+  ".7z",
+  ".gz",
+  ".tar",
+  ".bz2",
+  ".xz",
+]
+
+executable_types = [
+  "MACHO",
+  "MACHO_FAT",
+  "ELF",
+  "PE",
+  "SCRIPT",
+]
+
+media_types = [
+  "PNG",
+  "JPEG",
+  "MP4",
+  "MP3",
+  "MKV",
+  "FLAC",
+  "WAV",
+  "AVI",
+  "OGG",
+]
+
+tar_candidate_types = [
+  "TAR",
+  "GZIP",
+  "BZIP2",
+  "XZ",
+]
+
+xml_html_prefixes = [
+  "<?xml",
+  "<!DOCTYPE",
+  "<html",
+  "<HTML",
+  "<svg",
+]
+
+polyglot_exec_signatures = [
+  { hex = "7f454c46", label = "ELF executable" },
+  { hex = "cffaedfe", label = "Mach-O 64-bit LE" },
+  { hex = "feedfacf", label = "Mach-O 64-bit BE" },
+  { hex = "cefaedfe", label = "Mach-O 32-bit LE" },
+  { hex = "cafebabe", label = "Mach-O Fat / Java Class" },
+  { ascii = "#!/bin/", label = "Shell script shebang" },
+  { ascii = "#!/usr/bin/", label = "Script shebang" },
+  { ascii = "#!/usr/bin/env ", label = "Env script shebang" },
+]
+
+magic_signatures = [
+  { type = "PDF", offset = 0, ascii = "%PDF-" },
+  { type = "EPUB", offset = 0, hex = "504b0304", contains_ascii = "mimetypeapplication/epub+zip", contains_window = 128 },
+  { type = "EPUB", offset = 0, hex = "504b0506", contains_ascii = "mimetypeapplication/epub+zip", contains_window = 128 },
+  { type = "ZIP", offset = 0, hex = "504b0304" },
+  { type = "ZIP", offset = 0, hex = "504b0506" },
+  { type = "MACHO", offset = 0, hex = "cffaedfe" },
+  { type = "MACHO", offset = 0, hex = "feedfacf" },
+  { type = "MACHO", offset = 0, hex = "cefaedfe" },
+  { type = "MACHO_FAT", offset = 0, hex = "cafebabe" },
+  { type = "ELF", offset = 0, hex = "7f454c46" },
+  { type = "PE", offset = 0, ascii = "MZ" },
+  { type = "SCRIPT", offset = 0, ascii = "#!" },
+  { type = "PNG", offset = 0, hex = "89504e470d0a1a0a" },
+  { type = "JPEG", offset = 0, hex = "ffd8ff" },
+  { type = "GIF", offset = 0, ascii = "GIF87a" },
+  { type = "GIF", offset = 0, ascii = "GIF89a" },
+  { type = "WAV", offset = 0, ascii = "RIFF", min_length = 12, secondary_offset = 8, secondary_ascii = "WAVE" },
+  { type = "AVI", offset = 0, ascii = "RIFF", min_length = 12, secondary_offset = 8, secondary_ascii = "AVI " },
+  { type = "WEBP", offset = 0, ascii = "RIFF", min_length = 12, secondary_offset = 8, secondary_ascii = "WEBP" },
+  { type = "RIFF", offset = 0, ascii = "RIFF", min_length = 12 },
+  { type = "MP4", offset = 4, ascii = "ftyp", min_length = 12 },
+  { type = "MKV", offset = 0, hex = "1a45dfa3" },
+  { type = "MP3", offset = 0, ascii = "ID3" },
+  { type = "MP3", offset = 0, hex = "ffe0", mask_hex = "ffe0", min_length = 2 },
+  { type = "FLAC", offset = 0, ascii = "fLaC" },
+  { type = "OGG", offset = 0, ascii = "OggS" },
+  { type = "RAR", offset = 0, hex = "526172211a07" },
+  { type = "7Z", offset = 0, hex = "377abcaf271c" },
+  { type = "GZIP", offset = 0, hex = "1f8b" },
+  { type = "BZIP2", offset = 0, ascii = "BZh" },
+  { type = "XZ", offset = 0, hex = "fd377a585a00" },
+  { type = "TAR", offset = 257, ascii = "ustar", min_length = 263 },
+  { type = "DS_STORE", offset = 0, hex = "0000000142756431" },
+]
+
+[common.expected_types]
+".pdf" = ["PDF"]
+".epub" = ["EPUB", "ZIP"]
+".zip" = ["ZIP", "EPUB"]
+".docx" = ["ZIP"]
+".xlsx" = ["ZIP"]
+".pptx" = ["ZIP"]
+".rar" = ["RAR"]
+".7z" = ["7Z"]
+".gz" = ["GZIP"]
+".tgz" = ["GZIP"]
+".bz2" = ["BZIP2"]
+".xz" = ["XZ"]
+".tar" = ["TAR"]
+".png" = ["PNG"]
+".jpg" = ["JPEG"]
+".jpeg" = ["JPEG"]
+".gif" = ["GIF"]
+".webp" = ["WEBP"]
+".mp3" = ["MP3"]
+".flac" = ["FLAC"]
+".ogg" = ["OGG"]
+".wav" = ["WAV"]
+".avi" = ["AVI"]
+".mp4" = ["MP4"]
+".m4a" = ["MP4"]
+".m4v" = ["MP4"]
+".mov" = ["MP4"]
+".mkv" = ["MKV"]
+".webm" = ["MKV"]
+".dmg" = ["DMG", "GZIP", "BZIP2", "XZ", "RAW_BINARY"]
+
+[common.macos_xattrs]
+quarantine = "com.apple.quarantine"
+where_from = "com.apple.metadata:kMDItemWhereFroms"
+
+[pdf]
+dangerous_names = [
+  "/JavaScript",
+  "/Launch",
+  "/EmbeddedFile",
+  "/EmbeddedFiles",
+  "/XFA",
+  "/RichMedia",
+  "/SubmitForm",
+  "/ImportData",
+  "/GoToE",
+  "/GoToR",
+  "/JBIG2Decode",
+  "/JPXDecode",
+  "/Flash",
+  "/SWF",
+]
+
+hex_obfuscated_dangerous_names = [
+  "/javascript",
+  "/js",
+  "/launch",
+  "/openaction",
+  "/aa",
+  "/embeddedfile",
+  "/embeddedfiles",
+  "/xfa",
+  "/richmedia",
+  "/submitform",
+  "/importdata",
+  "/jbig2decode",
+  "/jpxdecode",
+  "/gotoe",
+  "/gotor",
+  "/uri",
+]
+
+openaction_dangerous_tokens = [
+  "/JS",
+  "/JavaScript",
+  "/Launch",
+  "/URI",
+  "/GoToR",
+]
+
+js_flag_context_tokens = [
+  "/ADBE:HTML2PDF",
+  "/PTF",
+  "/PBC",
+]
+
+[[pdf.stream_malicious_patterns]]
+pattern = '\beval\s*\('
+description = "JavaScript eval()"
+case_insensitive = true
+
+[[pdf.stream_malicious_patterns]]
+pattern = '\bapp\.launchURL\b'
+description = "Acrobat app.launchURL"
+case_insensitive = true
+
+[[pdf.stream_malicious_patterns]]
+pattern = '\bthis\.exportDataObject\b'
+description = "Acrobat exportDataObject"
+case_insensitive = true
+
+[[pdf.stream_malicious_patterns]]
+pattern = '\bActiveXObject\b'
+description = "ActiveXObject"
+case_insensitive = true
+
+[[pdf.stream_malicious_patterns]]
+pattern = '\bWScript\b'
+description = "WScript"
+case_insensitive = true
+
+[[pdf.stream_malicious_patterns]]
+pattern = 'powershell(?:\.exe)?\b'
+description = "PowerShell command"
+case_insensitive = true
+
+[[pdf.stream_malicious_patterns]]
+pattern = '\bcmd\.exe\b'
+description = "cmd.exe reference"
+case_insensitive = true
+
+[[pdf.stream_malicious_patterns]]
+pattern = '\bosascript\b'
+description = "macOS osascript reference"
+case_insensitive = true
+
+[pdf.uri_schemes]
+suspicious_active = ["javascript:", "vbscript:", "data:"]
+local_file = ["file://", '\\']
+external_web = ["http://", "https://"]
+
+[epub]
+markup_extensions = [
+  ".xhtml",
+  ".html",
+  ".htm",
+  ".xml",
+  ".opf",
+  ".ncx",
+  ".css",
+  ".svg",
+  ".smil",
+]
+
+std_xml_namespaces = [
+  "http://www.w3.org/",
+  "https://www.w3.org/",
+  "http://www.idpf.org/",
+  "http://purl.org/",
+  "http://www.daisy.org/",
+  "http://ns.adobe.com/",
+  "http://calibre.kovidgoyal.net/",
+  "http://openebook.org/",
+  "http://schemas.",
+  "http://www.oasis-open.org/",
+]
+
+event_handler_names = [
+  "load",
+  "error",
+  "click",
+  "mouseover",
+  "mouseenter",
+  "focus",
+  "blur",
+  "submit",
+  "change",
+  "input",
+  "keydown",
+  "keyup",
+  "resize",
+  "unload",
+  "abort",
+  "begin",
+  "end",
+]
+
+[[epub.dangerous_html_patterns]]
+pattern = '<script\b'
+code = "EPUB_SCRIPT_TAG"
+description = "HTML/SVG <script> tag"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = 'javascript\s*:'
+code = "EPUB_JAVASCRIPT_URI"
+description = "javascript: URI"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = 'vbscript\s*:'
+code = "EPUB_VBSCRIPT_URI"
+description = "vbscript: URI"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = '\bon(?:load|error|click|mouseover|mouseenter|focus|blur|submit|change|input|keydown|keyup|resize|unload|abort|begin|end)\s*='
+code = "EPUB_EVENT_HANDLER"
+description = "Inline DOM event handler"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = '<iframe\b'
+code = "EPUB_IFRAME"
+description = "<iframe> tag"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = '<object\b'
+code = "EPUB_OBJECT_TAG"
+description = "<object> tag"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = '<embed\b'
+code = "EPUB_EMBED_TAG"
+description = "<embed> tag"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = '<applet\b'
+code = "EPUB_APPLET_TAG"
+description = "<applet> tag"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = "http-equiv\\s*=\\s*['\"]?refresh"
+code = "EPUB_META_REFRESH"
+description = "Meta refresh redirect"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = '<!ENTITY\b[^>]*\b(?:SYSTEM|PUBLIC)\b'
+code = "EPUB_XXE_ENTITY"
+description = "External XML ENTITY declaration (XXE)"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = 'data:(?:text/html|application/javascript|text/javascript)'
+code = "EPUB_DATA_URI_ACTIVE"
+description = "Executable data: URI"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = '\beval\s*\('
+code = "EPUB_JS_EVAL"
+description = "JavaScript eval()"
+case_insensitive = true
+
+[[epub.warn_html_patterns]]
+pattern = '<form\b'
+code = "EPUB_FORM_TAG"
+description = "<form> tag inside book content"
+case_insensitive = true
+
+[[epub.warn_html_patterns]]
+pattern = '@import\b'
+code = "EPUB_CSS_IMPORT"
+description = "CSS @import rule"
+case_insensitive = true
+
+[epub.sanitize]
+strip_paired_tags = ["script", "iframe", "object", "applet"]
+strip_void_tags = ["embed"]
+
+[media]
+metadata_script_markers = ["<script", "javascript:"]
+riff_inspected_chunks = ["LIST", "INFO", "JUNK", "id3 ", "ID3 "]
+mkv_top_level_element_ids = [440786851, 408125543, 236]
+flac_inspected_block_types = [2, 4, 6]
+flac_text_block_types = [2, 4]
+
+[media.image_eof_markers]
+".png" = { ascii = "IEND", tail_offset = 8 }
+".jpg" = { hex = "ffd9", tail_offset = 2 }
+".jpeg" = { hex = "ffd9", tail_offset = 2 }
+
+[limits]
+zip_max_entry_size_bytes = 26214400
+zip_max_total_uncomp_budget_bytes = 104857600
+zip_max_depth = 3
+zip_bomb_min_uncomp_bytes = 524288000
+zip_bomb_min_ratio = 100.0
+tar_max_entry_size_bytes = 26214400
+tar_max_total_budget_bytes = 104857600
+tar_bomb_min_uncomp_bytes = 524288000
+tar_bomb_min_ratio = 100.0
