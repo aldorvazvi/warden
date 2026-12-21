@@ -6,3 +6,4 @@ build-asan/
 *.a
 *.dSYM/
 compile_commands.json
+docs/
