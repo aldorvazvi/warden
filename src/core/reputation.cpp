@@ -4,19 +4,47 @@
 
 #include <curl/curl.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <mutex>
 #include <thread>
 
 namespace warden {
 
 namespace {
 
+constexpr size_t kMaxHttpResponseBytes = 4ULL * 1024 * 1024; // 4 MiB
+constexpr double kVtNotFoundCacheTtlSeconds = 3600.0;        // 1 hour for negative 404 lookups
+
+void ensure_curl_global_init() {
+    static std::once_flag once;
+    std::call_once(once, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
+}
+
+bool has_header_injection_chars(std::string_view s) {
+    for (unsigned char c : s) {
+        if (c == '\r' || c == '\n' || c == '\0') return true;
+    }
+    return false;
+}
+
+struct CurlBuf {
+    std::string data;
+    bool overflow = false;
+};
+
 size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    if (size != 0 && nmemb > SIZE_MAX / size) return 0;
     size_t total = size * nmemb;
-    auto* out = static_cast<std::string*>(userdata);
-    out->append(ptr, total);
+    auto* buf = static_cast<CurlBuf*>(userdata);
+    if (total > kMaxHttpResponseBytes || buf->data.size() > kMaxHttpResponseBytes - total) {
+        buf->overflow = true;
+        return 0; // aborts curl transfer with CURLE_WRITE_ERROR
+    }
+    buf->data.append(ptr, total);
     return total;
 }
 
@@ -35,10 +63,15 @@ void apply_vt_response(FileReport& report, int status, const std::optional<JsonV
         const JsonValue* attrs = (data && data->is_object()) ? data->get("attributes") : nullptr;
         const JsonValue* stats = (attrs && attrs->is_object()) ? attrs->get("last_analysis_stats") : nullptr;
 
-        int64_t malicious = (stats && stats->get("malicious")) ? stats->get("malicious")->as_int(0) : 0;
-        int64_t suspicious = (stats && stats->get("suspicious")) ? stats->get("suspicious")->as_int(0) : 0;
-        int64_t undetected = (stats && stats->get("undetected")) ? stats->get("undetected")->as_int(0) : 0;
-        int64_t harmless = (stats && stats->get("harmless")) ? stats->get("harmless")->as_int(0) : 0;
+        auto safe_stat = [&](const char* key) -> int64_t {
+            if (!stats || !stats->get(key)) return 0;
+            int64_t v = stats->get(key)->as_int(0);
+            return std::clamp<int64_t>(v, 0, 1000000000LL);
+        };
+        int64_t malicious = safe_stat("malicious");
+        int64_t suspicious = safe_stat("suspicious");
+        int64_t undetected = safe_stat("undetected");
+        int64_t harmless = safe_stat("harmless");
         int64_t total = malicious + suspicious + undetected + harmless;
 
         JsonValue vt_meta = JsonValue::object();
@@ -123,6 +156,7 @@ HttpResponse default_http_call(
     const std::map<std::string, std::string>& headers,
     const std::optional<std::string>& post_body,
     double timeout_seconds) {
+    ensure_curl_global_init();
     HttpResponse resp;
     CURL* curl = curl_easy_init();
     if (!curl) {
@@ -130,9 +164,15 @@ HttpResponse default_http_call(
         return resp;
     }
 
-    std::string body_buf;
+    CurlBuf body_buf;
     struct curl_slist* hdr_list = nullptr;
     for (const auto& [k, v] : headers) {
+        if (has_header_injection_chars(k) || has_header_injection_chars(v)) {
+            if (hdr_list) curl_slist_free_all(hdr_list);
+            curl_easy_cleanup(curl);
+            resp.error = "Invalid control characters in HTTP header";
+            return resp;
+        }
         std::string line = k + ": " + v;
         hdr_list = curl_slist_append(hdr_list, line.c_str());
     }
@@ -141,8 +181,17 @@ HttpResponse default_http_call(
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdr_list);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body_buf);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    long timeout_ms = static_cast<long>(timeout_seconds * 1000.0);
+    // Do NOT follow redirects automatically: prevents leaking auth headers (x-apikey / Auth-Key) cross-origin
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+#if defined(CURLOPT_PROTOCOLS_STR)
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+#elif defined(CURLOPT_PROTOCOLS)
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+#endif
+    double safe_timeout = (std::isfinite(timeout_seconds) && timeout_seconds > 0.0)
+                              ? std::min(timeout_seconds, 3600.0)
+                              : kDefaultHttpTimeout;
+    long timeout_ms = static_cast<long>(safe_timeout * 1000.0);
     if (timeout_ms <= 0) timeout_ms = 10000;
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, timeout_ms);
@@ -154,16 +203,19 @@ HttpResponse default_http_call(
     }
 
     CURLcode rc = curl_easy_perform(curl);
-    if (rc != CURLE_OK) {
+    if (body_buf.overflow) {
+        resp.status = 0;
+        resp.error = "HTTP response exceeded 4 MiB safety limit";
+    } else if (rc != CURLE_OK) {
         resp.status = 0;
         resp.error = curl_easy_strerror(rc);
     } else {
         long http_code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
         resp.status = static_cast<int>(http_code);
-        if (!body_buf.empty()) {
+        if (!body_buf.data.empty()) {
             try {
-                resp.payload = JsonValue::parse(body_buf);
+                resp.payload = JsonValue::parse(body_buf.data);
             } catch (const std::exception&) {
                 if (resp.status == 200) {
                     resp.error = "Invalid JSON response";
@@ -191,9 +243,9 @@ void query_virustotal(FileReport& report, const VTOptions& opts) {
         return;
     }
 
-    // 1. Check local SHA-256 cache first (0 quota used)
+    // 1. Check local SHA-256 cache first (0 quota used; shorter TTL for negative 404s)
     if (opts.use_cache) {
-        if (auto cached = vt_cache_get(report.sha256)) {
+        if (auto cached = vt_cache_get(report.sha256, kDefaultCacheTtlSeconds, std::nullopt, kVtNotFoundCacheTtlSeconds)) {
             std::optional<JsonValue> pl;
             if (!cached->payload.is_null()) pl = cached->payload;
             apply_vt_response(report, cached->http_status, pl, "", true);
@@ -233,7 +285,7 @@ void query_virustotal(FileReport& report, const VTOptions& opts) {
     }
 
     if (snap.remaining_min <= 0) {
-        double wait_s = snap.wait_seconds_for_next;
+        double wait_s = std::clamp(snap.wait_seconds_for_next, 0.0, 65.0);
         if (opts.wait_for_rate_limit && wait_s > 0.0) {
             char buf[64];
             std::snprintf(buf, sizeof(buf), "%.1f", wait_s);

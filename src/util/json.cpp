@@ -1,6 +1,7 @@
 #include "util/json.hpp"
 #include "util/bytes.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -27,8 +28,10 @@ public:
     }
 
 private:
+    static constexpr int kMaxDepth = 128;
     std::string_view s_;
     size_t pos_ = 0;
+    int depth_ = 0;
 
     void skip_ws() {
         while (pos_ < s_.size()) {
@@ -106,13 +109,20 @@ private:
                     case 't': out.push_back('\t'); break;
                     case 'u': {
                         uint32_t cp = parse_hex4();
-                        if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 2 <= s_.size() &&
+                        if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 6 <= s_.size() &&
                             s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
+                            size_t saved = pos_;
                             pos_ += 2;
                             uint32_t lo = parse_hex4();
                             if (lo >= 0xDC00 && lo <= 0xDFFF) {
                                 cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                            } else {
+                                // Not a valid low surrogate; rewind so next \uXXXX is parsed normally
+                                pos_ = saved;
+                                cp = 0xFFFD;
                             }
+                        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+                            cp = 0xFFFD;
                         }
                         append_utf8(out, cp);
                         break;
@@ -167,16 +177,25 @@ private:
             } catch (...) {
             }
         }
-        double dval = std::stod(token);
+        errno = 0;
+        char* endptr = nullptr;
+        double dval = std::strtod(token.c_str(), &endptr);
+        if (endptr != token.c_str() + token.size() || !std::isfinite(dval)) {
+            throw std::runtime_error("JSON number out of range: " + token);
+        }
         return JsonValue(dval);
     }
 
     JsonValue parse_array() {
+        if (++depth_ > kMaxDepth) {
+            throw std::runtime_error("JSON maximum nesting depth exceeded");
+        }
         get(); // '['
         JsonValue::Array arr;
         skip_ws();
         if (peek() == ']') {
             ++pos_;
+            --depth_;
             return JsonValue(std::move(arr));
         }
         while (true) {
@@ -186,15 +205,20 @@ private:
             if (c == ']') break;
             if (c != ',') throw std::runtime_error("Expected ',' or ']' in JSON array");
         }
+        --depth_;
         return JsonValue(std::move(arr));
     }
 
     JsonValue parse_object() {
+        if (++depth_ > kMaxDepth) {
+            throw std::runtime_error("JSON maximum nesting depth exceeded");
+        }
         get(); // '{'
         JsonValue::Object obj;
         skip_ws();
         if (peek() == '}') {
             ++pos_;
+            --depth_;
             return JsonValue(std::move(obj));
         }
         while (true) {
@@ -208,6 +232,7 @@ private:
             if (c == '}') break;
             if (c != ',') throw std::runtime_error("Expected ',' or '}' in JSON object");
         }
+        --depth_;
         return JsonValue(std::move(obj));
     }
 };
@@ -327,7 +352,14 @@ bool JsonValue::as_bool(bool def) const {
 
 int64_t JsonValue::as_int(int64_t def) const {
     if (is_int()) return std::get<int64_t>(data_);
-    if (is_double()) return static_cast<int64_t>(std::get<double>(data_));
+    if (is_double()) {
+        double d = std::get<double>(data_);
+        // IEEE-754 double bounds for UB-free conversion to int64_t: [-2^63, 2^63)
+        if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+            return def;
+        }
+        return static_cast<int64_t>(d);
+    }
     return def;
 }
 

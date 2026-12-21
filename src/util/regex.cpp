@@ -7,6 +7,24 @@
 
 namespace warden {
 
+namespace {
+
+constexpr uint32_t kPcre2MatchLimit = 250000;
+constexpr uint32_t kPcre2DepthLimit = 10000;
+constexpr uint32_t kPcre2HeapLimitKiB = 16384;
+
+pcre2_match_context* create_safe_match_context() {
+    pcre2_match_context* ctx = pcre2_match_context_create(nullptr);
+    if (ctx) {
+        pcre2_set_match_limit(ctx, kPcre2MatchLimit);
+        pcre2_set_depth_limit(ctx, kPcre2DepthLimit);
+        pcre2_set_heap_limit(ctx, kPcre2HeapLimitKiB);
+    }
+    return ctx;
+}
+
+} // namespace
+
 struct Regex::Impl {
     pcre2_code* re = nullptr;
     ~Impl() {
@@ -44,6 +62,7 @@ bool Regex::search(const uint8_t* data, size_t len, RegexMatch* out, size_t star
     if (!code_ || !code_->re || start_offset > len) return false;
     pcre2_match_data* md = pcre2_match_data_create_from_pattern(code_->re, nullptr);
     if (!md) return false;
+    pcre2_match_context* mctx = create_safe_match_context();
 
     int rc = pcre2_match(
         code_->re,
@@ -52,7 +71,9 @@ bool Regex::search(const uint8_t* data, size_t len, RegexMatch* out, size_t star
         start_offset,
         0,
         md,
-        nullptr);
+        mctx);
+
+    if (mctx) pcre2_match_context_free(mctx);
 
     bool matched = rc >= 0;
     if (matched && out) {
@@ -80,6 +101,7 @@ std::vector<RegexMatch> Regex::find_all(const uint8_t* data, size_t len) const {
 
     pcre2_match_data* md = pcre2_match_data_create_from_pattern(code_->re, nullptr);
     if (!md) return results;
+    pcre2_match_context* mctx = create_safe_match_context();
 
     size_t offset = 0;
     while (offset <= len) {
@@ -90,7 +112,7 @@ std::vector<RegexMatch> Regex::find_all(const uint8_t* data, size_t len) const {
             offset,
             0,
             md,
-            nullptr);
+            mctx);
         if (rc < 0) break;
 
         PCRE2_SIZE* ov = pcre2_get_ovector_pointer(md);
@@ -115,6 +137,7 @@ std::vector<RegexMatch> Regex::find_all(const uint8_t* data, size_t len) const {
         }
     }
 
+    if (mctx) pcre2_match_context_free(mctx);
     pcre2_match_data_free(md);
     return results;
 }

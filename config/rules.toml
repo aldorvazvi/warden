@@ -120,6 +120,8 @@ executable_types = [
 media_types = [
   "PNG",
   "JPEG",
+  "GIF",
+  "WEBP",
   "MP4",
   "MP3",
   "MKV",
@@ -222,6 +224,12 @@ magic_signatures = [
 ".mkv" = ["MKV"]
 ".webm" = ["MKV"]
 ".dmg" = ["DMG", "GZIP", "BZIP2", "XZ", "RAW_BINARY"]
+".html" = ["XML_HTML", "TEXT"]
+".htm" = ["XML_HTML", "TEXT"]
+".xhtml" = ["XML_HTML", "TEXT"]
+".svg" = ["XML_HTML", "TEXT"]
+".xml" = ["XML_HTML", "TEXT"]
+".rels" = ["XML_HTML", "TEXT"]
 
 [common.macos_xattrs]
 quarantine = "com.apple.quarantine"
@@ -270,6 +278,13 @@ openaction_dangerous_tokens = [
   "/Launch",
   "/URI",
   "/GoToR",
+  "/GoToE",
+  "/Next",
+  "/Named",
+  "/SubmitForm",
+  "/ImportData",
+  "/RichMedia",
+  "/Rendition",
 ]
 
 js_flag_context_tokens = [
@@ -345,7 +360,10 @@ std_xml_namespaces = [
   "http://ns.adobe.com/",
   "http://calibre.kovidgoyal.net/",
   "http://openebook.org/",
-  "http://schemas.",
+  "http://schemas.openxmlformats.org/",
+  "http://schemas.microsoft.com/",
+  "http://schemas.xmlsoap.org/",
+  "http://schemas.google.com/",
   "http://www.oasis-open.org/",
 ]
 
@@ -353,24 +371,63 @@ event_handler_names = [
   "load",
   "error",
   "click",
+  "dblclick",
+  "auxclick",
+  "contextmenu",
   "mouseover",
   "mouseenter",
+  "mouseleave",
+  "mouseout",
+  "mousedown",
+  "mouseup",
+  "mousemove",
+  "pointerover",
+  "pointerenter",
+  "pointerdown",
+  "pointerup",
   "focus",
+  "focusin",
+  "focusout",
   "blur",
   "submit",
+  "reset",
   "change",
   "input",
+  "invalid",
+  "select",
   "keydown",
   "keyup",
+  "keypress",
   "resize",
+  "scroll",
+  "wheel",
   "unload",
+  "beforeunload",
+  "pageshow",
+  "hashchange",
+  "message",
   "abort",
+  "toggle",
+  "animationstart",
+  "animationend",
+  "animationiteration",
+  "transitionend",
+  "drag",
+  "drop",
+  "cut",
+  "copy",
+  "paste",
+  "play",
+  "canplay",
+  "ended",
+  "waiting",
   "begin",
   "end",
+  "repeat",
 ]
 
 [[epub.dangerous_html_patterns]]
-pattern = '<script\b'
+pattern = '<(?:[a-z0-9_-]+:)?script\b'
 code = "EPUB_SCRIPT_TAG"
 description = "HTML/SVG <script> tag"
 case_insensitive = true
@@ -388,37 +445,43 @@ description = "vbscript: URI"
 case_insensitive = true
 
 [[epub.dangerous_html_patterns]]
-pattern = '\bon(?:load|error|click|mouseover|mouseenter|focus|blur|submit|change|input|keydown|keyup|resize|unload|abort|begin|end)\s*='
+pattern = "(?:[\\s/]|(?<=[\"']))on(?:load|error|click|dblclick|auxclick|contextmenu|mouseover|mouseenter|mouseleave|mouseout|mousedown|mouseup|mousemove|pointerover|pointerenter|pointerdown|pointerup|pointermove|pointerout|pointerleave|pointercancel|touchstart|touchend|touchmove|touchcancel|focus|focusin|focusout|blur|submit|reset|change|input|beforeinput|invalid|select|keydown|keyup|keypress|resize|scroll|wheel|unload|beforeunload|pageshow|pagehide|popstate|storage|hashchange|message|abort|toggle|beforetoggle|animationstart|animationend|animationiteration|transitionend|drag|drop|cut|copy|paste|play|playing|pause|canplay|ended|waiting|progress|loadeddata|loadedmetadata|loadstart|seeked|seeking|stalled|suspend|timeupdate|volumechange|durationchange|emptied|close|cancel|cuechange|afterprint|beforeprint|online|offline|formdata|compositionstart|compositionend|securitypolicyviolation|slotchange|begin|end|repeat)\\s*="
 code = "EPUB_EVENT_HANDLER"
 description = "Inline DOM event handler"
 case_insensitive = true
 
 [[epub.dangerous_html_patterns]]
-pattern = '<iframe\b'
+pattern = '<(?:[a-z0-9_-]+:)?iframe\b'
 code = "EPUB_IFRAME"
 description = "<iframe> tag"
 case_insensitive = true
 
 [[epub.dangerous_html_patterns]]
-pattern = '<object\b'
+pattern = '<(?:[a-z0-9_-]+:)?object\b'
 code = "EPUB_OBJECT_TAG"
 description = "<object> tag"
 case_insensitive = true
 
 [[epub.dangerous_html_patterns]]
-pattern = '<embed\b'
+pattern = '<(?:[a-z0-9_-]+:)?embed\b'
 code = "EPUB_EMBED_TAG"
 description = "<embed> tag"
 case_insensitive = true
 
 [[epub.dangerous_html_patterns]]
-pattern = '<applet\b'
+pattern = '<(?:[a-z0-9_-]+:)?applet\b'
 code = "EPUB_APPLET_TAG"
 description = "<applet> tag"
 case_insensitive = true
 
 [[epub.dangerous_html_patterns]]
-pattern = "http-equiv\\s*=\\s*['\"]?refresh"
+pattern = '<(?:[a-z0-9_-]+:)?foreignObject\b'
+code = "EPUB_FOREIGN_OBJECT"
+description = "SVG <foreignObject> tag"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = "http-equiv\\s*=\\s*['\"]?\\s*refresh\\b"
 code = "EPUB_META_REFRESH"
 description = "Meta refresh redirect"
 case_insensitive = true
@@ -430,7 +493,13 @@ description = "External XML ENTITY declaration (XXE)"
 case_insensitive = true
 
 [[epub.dangerous_html_patterns]]
-pattern = 'data:(?:text/html|application/javascript|text/javascript)'
+pattern = '<\?xml-stylesheet\b'
+code = "EPUB_XML_STYLESHEET"
+description = "XML stylesheet processing instruction (XSLT/SSRF)"
+case_insensitive = true
+
+[[epub.dangerous_html_patterns]]
+pattern = 'data\s*:\s*(?:text/html|application/xhtml\+xml|text/xml|application/xml|application/javascript|text/javascript|text/ecmascript|application/ecmascript|image/svg\+xml)'
 code = "EPUB_DATA_URI_ACTIVE"
 description = "Executable data: URI"
 case_insensitive = true
@@ -459,9 +528,9 @@ strip_void_tags = ["embed"]
 
 [media]
 metadata_script_markers = ["<script", "javascript:"]
-riff_inspected_chunks = ["LIST", "INFO", "JUNK", "id3 ", "ID3 "]
+riff_inspected_chunks = ["LIST", "INFO", "JUNK", "id3 ", "ID3 ", "EXIF", "XMP "]
 mkv_top_level_element_ids = [440786851, 408125543, 236]
-flac_inspected_block_types = [2, 4, 6]
+flac_inspected_block_types = [1, 2, 4, 6]
 flac_text_block_types = [2, 4]
 
 [media.image_eof_markers]

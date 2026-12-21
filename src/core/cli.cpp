@@ -9,15 +9,19 @@
 #include "util/regex.hpp"
 #include "version.hpp"
 
+#include <signal.h>
 #include <termios.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace warden {
@@ -77,17 +81,51 @@ std::string format_quota_line(const VTQuotaSnapshot& snap, const Colors& c) {
            " this month (" + snap.month_utc + " UTC)";
 }
 
+struct TermiosGuard {
+    static inline struct termios saved_termios{};
+    static inline std::atomic<bool> active{false};
+    struct sigaction old_sigint{};
+    bool installed = false;
+
+    static void handle_sigint(int) {
+        if (active.exchange(false)) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &saved_termios);
+        }
+        _exit(130);
+    }
+
+    TermiosGuard() {
+        if (tcgetattr(STDIN_FILENO, &saved_termios) == 0) {
+            struct termios newt = saved_termios;
+            newt.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+            active.store(true);
+            struct sigaction sa{};
+            sa.sa_handler = handle_sigint;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGINT, &sa, &old_sigint);
+            tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+            installed = true;
+        }
+    }
+
+    ~TermiosGuard() {
+        if (installed) {
+            if (active.exchange(false)) {
+                tcsetattr(STDIN_FILENO, TCSANOW, &saved_termios);
+            }
+            sigaction(SIGINT, &old_sigint, nullptr);
+        }
+    }
+};
+
 std::string read_hidden_line(const std::string& prompt) {
     if (isatty(STDIN_FILENO)) {
         std::cerr << prompt << std::flush;
-        struct termios oldt{}, newt{};
-        tcgetattr(STDIN_FILENO, &oldt);
-        newt = oldt;
-        newt.c_lflag &= ~static_cast<tcflag_t>(ECHO);
-        tcsetattr(STDIN_FILENO, TCSANOW, &newt);
         std::string line;
-        std::getline(std::cin, line);
-        tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+        {
+            TermiosGuard guard;
+            std::getline(std::cin, line);
+        }
         std::cerr << "\n";
         return trim_ascii(line);
     }
@@ -175,11 +213,11 @@ int print_allowlist(bool as_json, const Colors& c) {
             std::cout << "  " << c.dim << "(empty)" << c.reset << "\n";
         }
         for (const auto& [digest, meta] : entries) {
-            std::string fn = meta.filename.empty() ? "(hash only)" : meta.filename;
-            std::string reason = meta.reason.empty() ? "-" : meta.reason;
+            std::string fn = meta.filename.empty() ? "(hash only)" : sanitize_terminal_string(meta.filename);
+            std::string reason = meta.reason.empty() ? "-" : sanitize_terminal_string(meta.reason);
             std::cout << "  " << c.green << digest.substr(0, 16) << "…" << c.reset
                       << "  " << c.bold << fn << c.reset
-                      << "  " << c.dim << "[" << meta.added_at << "]" << c.reset << "\n";
+                      << "  " << c.dim << "[" << sanitize_terminal_string(meta.added_at) << "]" << c.reset << "\n";
             std::cout << "    " << c.dim << "Reason:" << c.reset << " " << reason << "\n";
         }
     }
@@ -188,25 +226,29 @@ int print_allowlist(bool as_json, const Colors& c) {
 
 void print_report(const FileReport& report, const Colors& c, bool verbose, bool show_online_info) {
     namespace fs = std::filesystem;
-    std::string name = fs::path(report.path).filename().string();
+    std::string name = sanitize_terminal_string(fs::path(report.path).filename().string());
     char hbuf[32];
     std::snprintf(hbuf, sizeof(hbuf), "%.2f", report.entropy);
     std::string al_note = report.allowlisted
-                              ? ("  " + c.cyan + "(allowlisted: " + report.allowlist_reason.value_or("") + ")" + c.reset)
+                              ? ("  " + c.cyan + "(allowlisted: " +
+                                 sanitize_terminal_string(report.allowlist_reason.value_or("")) + ")" + c.reset)
                               : "";
     std::cout << c.verdict_badge(report.verdict) << " " << c.bold << name << c.reset
-              << "  " << c.dim << "(" << report.detected_type << ", " << format_size(report.size)
-              << ", H=" << hbuf << ")" << c.reset << al_note << "\n";
+              << "  " << c.dim << "(" << sanitize_terminal_string(report.detected_type) << ", "
+              << format_size(report.size) << ", H=" << hbuf << ")" << c.reset << al_note << "\n";
 
     if (verbose) {
-        std::cout << "         " << c.dim << "Path:" << c.reset << "       " << report.path << "\n";
+        std::cout << "         " << c.dim << "Path:" << c.reset << "       "
+                  << sanitize_terminal_string(report.path) << "\n";
         std::cout << "         " << c.dim << "SHA-256:" << c.reset << "    " << report.sha256 << "\n";
         std::cout << "         " << c.dim << "VirusTotal:" << c.reset << " " << report.virustotal_url << "\n";
         if (!report.where_from.empty()) {
-            std::cout << "         " << c.dim << "Origin:" << c.reset << "     " << report.where_from.back() << "\n";
+            std::cout << "         " << c.dim << "Origin:" << c.reset << "     "
+                      << sanitize_terminal_string(report.where_from.back()) << "\n";
         }
         if (report.quarantine.has_value()) {
-            std::cout << "         " << c.dim << "Quarantine:" << c.reset << " " << *report.quarantine << "\n";
+            std::cout << "         " << c.dim << "Quarantine:" << c.reset << " "
+                      << sanitize_terminal_string(*report.quarantine) << "\n";
         }
     }
 
@@ -214,9 +256,11 @@ void print_report(const FileReport& report, const Colors& c, bool verbose, bool 
         if (report.allowlisted && f.severity == Severity::WARN && !verbose) continue;
         bool is_online_info = (f.code.rfind("VT_", 0) == 0 || f.code.rfind("MB_", 0) == 0);
         if (f.severity == Severity::INFO && !verbose && !(show_online_info && is_online_info)) continue;
-        std::cout << "         " << c.severity_tag(f.severity) << " [" << f.code << "] " << f.message << "\n";
+        std::cout << "         " << c.severity_tag(f.severity) << " [" << sanitize_terminal_string(f.code)
+                  << "] " << sanitize_terminal_string(f.message) << "\n";
         if (f.detail.has_value() && (verbose || f.severity != Severity::INFO)) {
-            std::cout << "                " << c.dim << "-> " << *f.detail << c.reset << "\n";
+            std::cout << "                " << c.dim << "-> "
+                      << sanitize_terminal_string(*f.detail) << c.reset << "\n";
         }
     }
 
@@ -357,13 +401,22 @@ int run_cli(const std::vector<std::string>& raw_args) {
             auto v = require_value(i, tok);
             if (!v) return 3;
             try {
-                args.timeout = std::stod(*v);
+                size_t idx = 0;
+                double parsed = std::stod(*v, &idx);
+                if (idx != v->size() || !std::isfinite(parsed) || parsed <= 0.0 || parsed > 3600.0) {
+                    std::cerr << "warden: error: --timeout must be a finite number in (0, 3600]: "
+                              << sanitize_terminal_string(*v) << "\n";
+                    return 3;
+                }
+                args.timeout = parsed;
             } catch (...) {
-                std::cerr << "warden: error: invalid --timeout value: " << *v << "\n";
+                std::cerr << "warden: error: invalid --timeout value: "
+                          << sanitize_terminal_string(*v) << "\n";
                 return 3;
             }
         } else {
-            std::cerr << "warden: error: unrecognized argument: " << tok << "\n";
+            std::cerr << "warden: error: unrecognized argument: "
+                      << sanitize_terminal_string(tok) << "\n";
             return 3;
         }
     }
@@ -390,27 +443,43 @@ int run_cli(const std::vector<std::string>& raw_args) {
     }
 
     if (args.allow.has_value()) {
-        auto [digest, fname] = resolve_target_hash(*args.allow);
+        std::string digest, fname;
+        try {
+            std::tie(digest, fname) = resolve_target_hash(*args.allow);
+        } catch (const std::exception& exc) {
+            std::cerr << "warden: error: " << sanitize_terminal_string(exc.what()) << "\n";
+            return 3;
+        }
         if (digest.empty()) {
-            std::cerr << "warden: error: '" << *args.allow
+            std::cerr << "warden: error: '" << sanitize_terminal_string(*args.allow)
                       << "' is neither an existing file nor a valid 64-char SHA-256\n";
             return 3;
         }
         std::string p = allowlist_add(digest, fname, args.reason);
-        std::cout << "Allowlisted " << digest << " (" << (fname.empty() ? "hash" : fname) << ") in " << p << ".\n";
+        std::cout << "Allowlisted " << digest << " ("
+                  << (fname.empty() ? std::string("hash") : sanitize_terminal_string(fname))
+                  << ") in " << sanitize_terminal_string(p) << ".\n";
         if (args.paths.empty()) return 0;
     }
 
     if (args.unallow.has_value()) {
-        auto [digest, fname] = resolve_target_hash(*args.unallow);
+        std::string digest, fname;
+        try {
+            std::tie(digest, fname) = resolve_target_hash(*args.unallow);
+        } catch (const std::exception& exc) {
+            std::cerr << "warden: error: " << sanitize_terminal_string(exc.what()) << "\n";
+            return 3;
+        }
         if (digest.empty()) {
-            std::cerr << "warden: error: '" << *args.unallow
+            std::cerr << "warden: error: '" << sanitize_terminal_string(*args.unallow)
                       << "' is neither an existing file nor a valid 64-char SHA-256\n";
             return 3;
         }
         bool removed = allowlist_remove(digest);
         if (removed) {
-            std::cout << "Removed " << digest << " (" << (fname.empty() ? "hash" : fname) << ") from allowlist.\n";
+            std::cout << "Removed " << digest << " ("
+                      << (fname.empty() ? std::string("hash") : sanitize_terminal_string(fname))
+                      << ") from allowlist.\n";
         } else {
             std::cout << "Hash " << digest << " was not in allowlist.\n";
         }
@@ -430,15 +499,22 @@ int run_cli(const std::vector<std::string>& raw_args) {
         namespace fs = std::filesystem;
         std::error_code ec;
         if (!fs::is_regular_file(*args.sanitize, ec)) {
-            std::cerr << "warden: error: file not found: " << *args.sanitize << "\n";
+            std::cerr << "warden: error: file not found: " << sanitize_terminal_string(*args.sanitize) << "\n";
             return 3;
         }
-        SanitizeResult res = sanitize_file(*args.sanitize, args.out);
+        SanitizeResult res;
+        try {
+            res = sanitize_file(*args.sanitize, args.out);
+        } catch (const std::exception& exc) {
+            std::cerr << "warden: error: " << sanitize_terminal_string(exc.what()) << "\n";
+            return 3;
+        }
         bool original_removed = false;
         if (args.rm) {
-            if (res.success && res.output_path.has_value() &&
-                fs::is_regular_file(*res.output_path, ec) &&
-                fs::file_size(*res.output_path, ec) > 0 &&
+            std::error_code ec_reg, ec_sz;
+            bool out_is_reg = res.output_path.has_value() && fs::is_regular_file(*res.output_path, ec_reg) && !ec_reg;
+            uintmax_t out_sz = out_is_reg ? fs::file_size(*res.output_path, ec_sz) : 0;
+            if (res.success && out_is_reg && !ec_sz && out_sz > 0 &&
                 res.after_report.has_value() &&
                 res.after_report->verdict == Verdict::GREEN) {
                 if (fs::remove(res.source_path, ec) && !ec) {
@@ -456,17 +532,18 @@ int run_cli(const std::vector<std::string>& raw_args) {
             out["original_removed"] = original_removed;
             std::cout << out.dump(2) << "\n";
         } else {
-            std::string src_name = fs::path(res.source_path).filename().string();
+            std::string src_name = sanitize_terminal_string(fs::path(res.source_path).filename().string());
             std::string b_badge = res.before_report ? c.verdict_badge(res.before_report->verdict) : "";
             std::cout << c.bold << "Sanitize (CDR):" << c.reset << " " << src_name << "  " << b_badge << "\n";
             for (const auto& act : res.actions) {
-                std::cout << "  " << c.green << "✓" << c.reset << " " << act << "\n";
+                std::cout << "  " << c.green << "✓" << c.reset << " " << sanitize_terminal_string(act) << "\n";
             }
             for (const auto& note : res.notes) {
-                std::cout << "  " << c.yellow << "!" << c.reset << " " << note << "\n";
+                std::cout << "  " << c.yellow << "!" << c.reset << " " << sanitize_terminal_string(note) << "\n";
             }
             if (res.success && res.after_report.has_value() && res.output_path.has_value()) {
-                std::cout << "  " << c.dim << "Clean copy:" << c.reset << " " << *res.output_path << "\n\n";
+                std::cout << "  " << c.dim << "Clean copy:" << c.reset << " "
+                          << sanitize_terminal_string(*res.output_path) << "\n\n";
                 print_report(*res.after_report, c, args.verbose, false);
             }
         }
@@ -489,7 +566,9 @@ int run_cli(const std::vector<std::string>& raw_args) {
 
     auto [files, errors] = collect_targets(args.paths, args.recursive, args.include_hidden);
     if (!errors.empty()) {
-        for (const auto& e : errors) std::cerr << "warden: error: " << e << "\n";
+        for (const auto& e : errors) {
+            std::cerr << "warden: error: " << sanitize_terminal_string(e) << "\n";
+        }
         return 3;
     }
     if (files.empty()) {
@@ -506,13 +585,18 @@ int run_cli(const std::vector<std::string>& raw_args) {
     scan_opts.wait_for_rate_limit = !args.no_wait;
     scan_opts.timeout = args.timeout;
 
+    bool had_read_error = false;
     for (const auto& fpath : files) {
         try {
             reports.push_back(scan_file(fpath, scan_opts));
         } catch (const std::exception& exc) {
-            std::cerr << "warden: error reading " << fpath << ": " << exc.what() << "\n";
-            return 3;
+            std::cerr << "warden: error reading " << sanitize_terminal_string(fpath)
+                      << ": " << sanitize_terminal_string(exc.what()) << "\n";
+            had_read_error = true;
         }
+    }
+    if (reports.empty() && had_read_error) {
+        return 3;
     }
 
     Verdict worst = Verdict::GREEN;
@@ -566,6 +650,9 @@ int run_cli(const std::vector<std::string>& raw_args) {
         }
     }
 
+    if (had_read_error && worst != Verdict::RED) {
+        return 3;
+    }
     return verdict_exit_code(worst);
 }
 

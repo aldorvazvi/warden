@@ -17,10 +17,18 @@ struct FileHashStats {
     ByteVec header; // first up to 4096 bytes
 };
 
+std::string sha256_hex_bytes(const uint8_t* data, size_t len);
 FileHashStats compute_sha256_and_entropy(const std::string& path);
 std::string detect_magic(const ByteVec& header);
 std::string get_extension(const std::string& path);
 
+struct EntryFilenameRisks {
+    std::vector<std::string> bidi_codes;
+    bool double_ext_exec = false;
+    std::string double_ext_desc;
+};
+
+EntryFilenameRisks check_filename_risks(const std::string& filename);
 void inspect_filename(const std::string& path, FileReport& report);
 void inspect_extension_vs_magic(FileReport& report);
 void inspect_macos_metadata(const std::string& path, FileReport& report);

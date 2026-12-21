@@ -62,9 +62,11 @@ public:
     }
 
 private:
+    static constexpr int kMaxDepth = 64;
     std::string_view s_;
     size_t pos_ = 0;
     int line_ = 1;
+    int depth_ = 0;
 
     std::runtime_error error(const std::string& msg) const {
         return std::runtime_error("TOML parse error at line " + std::to_string(line_) + ": " + msg);
@@ -204,6 +206,9 @@ private:
     }
 
     TomlValue parse_array() {
+        if (++depth_ > kMaxDepth) {
+            throw error("TOML maximum nesting depth exceeded");
+        }
         get(); // '['
         TomlValue::Array arr;
         while (true) {
@@ -226,15 +231,20 @@ private:
             }
             throw error("Expected ',' or ']' in array");
         }
+        --depth_;
         return TomlValue(std::move(arr));
     }
 
     TomlValue parse_inline_table() {
+        if (++depth_ > kMaxDepth) {
+            throw error("TOML maximum nesting depth exceeded");
+        }
         get(); // '{'
         TomlValue tbl(TomlValue::Table{});
         skip_inline_ws();
         if (!eof() && peek() == '}') {
             ++pos_;
+            --depth_;
             return tbl;
         }
         while (true) {
@@ -251,6 +261,7 @@ private:
             if (c == '}') break;
             if (c != ',') throw error("Expected ',' or '}' in inline table");
         }
+        --depth_;
         return tbl;
     }
 
@@ -295,10 +306,21 @@ private:
         if (cleaned.empty() || cleaned == "+" || cleaned == "-") {
             throw error("Invalid value token");
         }
-        if (is_float) {
-            return TomlValue(std::stod(cleaned));
+        try {
+            size_t idx = 0;
+            if (is_float) {
+                double d = std::stod(cleaned, &idx);
+                if (idx != cleaned.size()) throw error("Invalid float literal: " + cleaned);
+                return TomlValue(d);
+            }
+            int64_t iv = static_cast<int64_t>(std::stoll(cleaned, &idx));
+            if (idx != cleaned.size()) throw error("Invalid integer literal: " + cleaned);
+            return TomlValue(iv);
+        } catch (const std::runtime_error&) {
+            throw;
+        } catch (...) {
+            throw error("Numeric literal out of range: " + cleaned);
         }
-        return TomlValue(static_cast<int64_t>(std::stoll(cleaned)));
     }
 
     TomlValue* navigate_table(TomlValue& root, const std::vector<std::string>& keys) {

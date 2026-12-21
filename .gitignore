@@ -1,4 +1,6 @@
 build/
+build-asan/
+.cache/
 .DS_Store
 *.o
 *.a

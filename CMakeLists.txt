@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+option(WARDEN_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
 find_package(PkgConfig REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(BZip2 REQUIRED)
@@ -56,12 +58,21 @@ target_include_directories(warden_lib PUBLIC
 
 target_compile_definitions(warden_lib PUBLIC
     WARDEN_VERSION="${PROJECT_VERSION}"
-    WARDEN_SOURCE_RULES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/config/rules.toml"
 )
 
 target_compile_options(warden_lib PRIVATE
     -Wall -Wextra -Wpedantic -Wno-unused-parameter
+    -fstack-protector-strong
 )
+
+if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+    target_compile_definitions(warden_lib PRIVATE _FORTIFY_SOURCE=2)
+endif()
+
+if(WARDEN_ENABLE_SANITIZERS)
+    target_compile_options(warden_lib PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(warden_lib PUBLIC -fsanitize=address,undefined)
+endif()
 
 target_link_libraries(warden_lib PUBLIC
     ZLIB::ZLIB

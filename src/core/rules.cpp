@@ -88,6 +88,21 @@ RegexRule compile_regex_rule(const TomlValue& entry, bool require_code) {
     return r;
 }
 
+uint64_t req_nonneg_u64(const TomlValue& tbl, const std::string& key, const std::string& ctx) {
+    int64_t v = req_field(tbl, key, ctx).as_int();
+    if (v < 0) throw std::runtime_error("Negative integer not allowed for '" + key + "' in " + ctx);
+    return static_cast<uint64_t>(v);
+}
+
+size_t opt_nonneg_size(const TomlValue& tbl, const std::string& key, const std::string& ctx, size_t def = 0) {
+    if (const auto* v = tbl.get(key)) {
+        int64_t iv = v->as_int();
+        if (iv < 0) throw std::runtime_error("Negative integer not allowed for '" + key + "' in " + ctx);
+        return static_cast<size_t>(iv);
+    }
+    return def;
+}
+
 MagicSignature parse_magic_signature(const TomlValue& entry) {
     check_allowed_keys(
         entry,
@@ -98,9 +113,9 @@ MagicSignature parse_magic_signature(const TomlValue& entry) {
 
     MagicSignature sig;
     sig.file_type = req_field(entry, "type", "magic_signature").as_string();
-    if (const auto* o = entry.get("offset")) sig.offset = static_cast<size_t>(o->as_int());
+    sig.offset = opt_nonneg_size(entry, "offset", "magic_signature", 0);
     sig.data = decode_sig_bytes(entry);
-    if (const auto* ml = entry.get("min_length")) sig.min_length = static_cast<size_t>(ml->as_int());
+    sig.min_length = opt_nonneg_size(entry, "min_length", "magic_signature", 0);
     if (const auto* mh = entry.get("mask_hex"); mh && mh->is_string() && !mh->as_string().empty()) {
         sig.mask = decode_hex(mh->as_string());
         if (sig.mask->size() != sig.data.size()) {
@@ -109,24 +124,20 @@ MagicSignature parse_magic_signature(const TomlValue& entry) {
     }
     if (entry.get("secondary_hex") || entry.get("secondary_ascii")) {
         sig.secondary_data = decode_sig_bytes(entry, "secondary_hex", "secondary_ascii");
-        sig.secondary_offset = entry.get("secondary_offset")
-                                   ? static_cast<size_t>(entry.get("secondary_offset")->as_int())
-                                   : 0;
+        sig.secondary_offset = opt_nonneg_size(entry, "secondary_offset", "magic_signature", 0);
     }
     if (entry.get("contains_hex") || entry.get("contains_ascii")) {
         sig.contains_data = decode_sig_bytes(entry, "contains_hex", "contains_ascii");
     }
-    if (const auto* cw = entry.get("contains_window")) {
-        sig.contains_window = static_cast<size_t>(cw->as_int());
-    }
+    sig.contains_window = opt_nonneg_size(entry, "contains_window", "magic_signature", 0);
     return sig;
 }
 
 } // namespace
 
 bool MagicSignature::matches(const ByteVec& header) const {
-    size_t req_len = std::max(min_length, offset + data.size());
-    if (header.size() < req_len) return false;
+    if (header.size() < min_length) return false;
+    if (!range_in_bounds(offset, data.size(), header.size())) return false;
 
     if (mask.has_value()) {
         for (size_t i = 0; i < data.size(); ++i) {
@@ -141,7 +152,7 @@ bool MagicSignature::matches(const ByteVec& header) const {
     if (secondary_data.has_value() && secondary_offset.has_value()) {
         size_t off = *secondary_offset;
         const auto& sd = *secondary_data;
-        if (header.size() < off + sd.size()) return false;
+        if (!range_in_bounds(off, sd.size(), header.size())) return false;
         for (size_t i = 0; i < sd.size(); ++i) {
             if (header[off + i] != sd[i]) return false;
         }
@@ -275,7 +286,7 @@ Rules parse_rules_toml(std::string_view toml_text) {
         check_allowed_keys(spec, {"ascii", "hex", "tail_offset"}, "media.image_eof_markers");
         ImageEofMarker mk;
         mk.marker = decode_sig_bytes(spec);
-        mk.tail_offset = static_cast<size_t>(req_field(spec, "tail_offset", "image_eof_markers").as_int());
+        mk.tail_offset = static_cast<size_t>(req_nonneg_u64(spec, "tail_offset", "image_eof_markers"));
         r.media.image_eof_markers[ext] = std::move(mk);
     }
 
@@ -288,14 +299,14 @@ Rules parse_rules_toml(std::string_view toml_text) {
         "tar_bomb_min_uncomp_bytes", "tar_bomb_min_ratio"
     }, "limits");
 
-    r.limits.zip_max_entry_size_bytes = static_cast<uint64_t>(req_field(lim, "zip_max_entry_size_bytes", "limits").as_int());
-    r.limits.zip_max_total_uncomp_budget_bytes = static_cast<uint64_t>(req_field(lim, "zip_max_total_uncomp_budget_bytes", "limits").as_int());
-    r.limits.zip_max_depth = static_cast<int>(req_field(lim, "zip_max_depth", "limits").as_int());
-    r.limits.zip_bomb_min_uncomp_bytes = static_cast<uint64_t>(req_field(lim, "zip_bomb_min_uncomp_bytes", "limits").as_int());
+    r.limits.zip_max_entry_size_bytes = req_nonneg_u64(lim, "zip_max_entry_size_bytes", "limits");
+    r.limits.zip_max_total_uncomp_budget_bytes = req_nonneg_u64(lim, "zip_max_total_uncomp_budget_bytes", "limits");
+    r.limits.zip_max_depth = static_cast<int>(req_nonneg_u64(lim, "zip_max_depth", "limits"));
+    r.limits.zip_bomb_min_uncomp_bytes = req_nonneg_u64(lim, "zip_bomb_min_uncomp_bytes", "limits");
     r.limits.zip_bomb_min_ratio = req_field(lim, "zip_bomb_min_ratio", "limits").as_float();
-    r.limits.tar_max_entry_size_bytes = static_cast<uint64_t>(req_field(lim, "tar_max_entry_size_bytes", "limits").as_int());
-    r.limits.tar_max_total_budget_bytes = static_cast<uint64_t>(req_field(lim, "tar_max_total_budget_bytes", "limits").as_int());
-    r.limits.tar_bomb_min_uncomp_bytes = static_cast<uint64_t>(req_field(lim, "tar_bomb_min_uncomp_bytes", "limits").as_int());
+    r.limits.tar_max_entry_size_bytes = req_nonneg_u64(lim, "tar_max_entry_size_bytes", "limits");
+    r.limits.tar_max_total_budget_bytes = req_nonneg_u64(lim, "tar_max_total_budget_bytes", "limits");
+    r.limits.tar_bomb_min_uncomp_bytes = req_nonneg_u64(lim, "tar_bomb_min_uncomp_bytes", "limits");
     r.limits.tar_bomb_min_ratio = req_field(lim, "tar_bomb_min_ratio", "limits").as_float();
 
     return r;
@@ -313,22 +324,11 @@ const Rules& get_rules() {
     static std::once_flag once;
     static Rules cached;
     std::call_once(once, []() {
-        namespace fs = std::filesystem;
+        // Only allow explicit opt-in via WARDEN_RULES_PATH; never auto-load relative CWD files
         if (const char* env_p = std::getenv("WARDEN_RULES_PATH"); env_p && *env_p) {
             cached = load_rules_file(env_p);
             return;
         }
-        std::error_code ec;
-        if (fs::is_regular_file("config/rules.toml", ec)) {
-            cached = load_rules_file("config/rules.toml");
-            return;
-        }
-#ifdef WARDEN_SOURCE_RULES_PATH
-        if (fs::is_regular_file(WARDEN_SOURCE_RULES_PATH, ec)) {
-            cached = load_rules_file(WARDEN_SOURCE_RULES_PATH);
-            return;
-        }
-#endif
         cached = parse_rules_toml(kEmbeddedRulesToml);
     });
     return cached;

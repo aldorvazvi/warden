@@ -14,6 +14,7 @@ inline constexpr int kVtLimitPerMin = 4;
 inline constexpr int kVtLimitPerDay = 500;
 inline constexpr int kVtLimitPerMonth = 15500;
 inline constexpr double kDefaultCacheTtlSeconds = 7.0 * 24.0 * 3600.0;
+inline constexpr double kDefaultNegativeCacheTtlSeconds = 3600.0;
 
 std::string get_config_dir();
 std::string config_path();
@@ -74,7 +75,8 @@ struct VTCacheEntry {
 std::optional<VTCacheEntry> vt_cache_get(
     const std::string& sha256,
     double ttl_seconds = kDefaultCacheTtlSeconds,
-    std::optional<double> now = std::nullopt);
+    std::optional<double> now = std::nullopt,
+    double negative_ttl_seconds = kDefaultNegativeCacheTtlSeconds);
 
 void vt_cache_put(
     const std::string& sha256,

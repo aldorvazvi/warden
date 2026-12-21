@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -22,7 +23,9 @@ public:
     JsonValue(int v) : data_(static_cast<int64_t>(v)) {}
     JsonValue(int64_t v) : data_(v) {}
     JsonValue(uint64_t v) : data_(static_cast<int64_t>(v)) {}
-    JsonValue(size_t v) : data_(static_cast<int64_t>(v)) {}
+    template <typename T>
+        requires (std::same_as<T, size_t> && !std::same_as<size_t, uint64_t>)
+    JsonValue(T v) : data_(static_cast<int64_t>(v)) {}
     JsonValue(double v) : data_(v) {}
     JsonValue(const char* v) : data_(std::string(v)) {}
     JsonValue(std::string v) : data_(std::move(v)) {}

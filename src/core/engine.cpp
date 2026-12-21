@@ -7,11 +7,23 @@
 #include "core/config.hpp"
 #include "core/rules.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <filesystem>
 #include <set>
+#include <utility>
 
 namespace warden {
+
+namespace {
+
+bool is_macos_app_bundle_name(const std::string& name) {
+    std::string low = to_lower_ascii(name);
+    return low.size() > 4 && low.compare(low.size() - 4, 4, ".app") == 0;
+}
+
+} // namespace
 
 FileReport scan_file(const std::string& path, const ScanOptions& opts) {
     namespace fs = std::filesystem;
@@ -34,6 +46,10 @@ FileReport scan_file(const std::string& path, const ScanOptions& opts) {
     inspect_macos_metadata(abs_path, report);
 
     // Dispatch format-specific analyzer
+    bool is_markup_ext = (report.extension == ".svg" || report.extension == ".html" ||
+                          report.extension == ".htm" || report.extension == ".xhtml" ||
+                          report.extension == ".xml" || report.extension == ".rels");
+    bool markup_scanned = false;
     if (report.detected_type == "PDF") {
         analyze_pdf(abs_path, report);
     } else if (report.detected_type == "EPUB" || report.detected_type == "ZIP") {
@@ -42,6 +58,14 @@ FileReport scan_file(const std::string& path, const ScanOptions& opts) {
         analyze_tarball(abs_path, report);
     } else if (common.media_types.count(report.detected_type)) {
         analyze_media_or_image(abs_path, report);
+    } else if (report.detected_type == "XML_HTML" || is_markup_ext) {
+        analyze_markup_file(abs_path, report);
+        markup_scanned = true;
+    }
+
+    // Also inspect web-markup/XML extensions when disguised with a media/container magic header (e.g. GIF89a+HTML polyglot)
+    if (!markup_scanned && is_markup_ext) {
+        analyze_markup_file(abs_path, report);
     }
 
     // Check extension vs detected type AFTER archive analyzer (which may refine ZIP -> EPUB)
@@ -100,6 +124,59 @@ std::pair<std::vector<std::string>, std::vector<std::string>> collect_targets(
     namespace fs = std::filesystem;
     std::set<std::string> files;
     std::vector<std::string> errors;
+    std::set<std::pair<dev_t, ino_t>> visited_dirs;
+
+    auto mark_dir_visited = [&](const fs::path& dir_path, bool allow_symlink) -> bool {
+        struct stat st{};
+        if (allow_symlink) {
+            if (stat(dir_path.c_str(), &st) != 0) return false;
+            if (!S_ISDIR(st.st_mode)) return false;
+        } else {
+            if (lstat(dir_path.c_str(), &st) != 0) return false;
+            if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return false;
+        }
+        return visited_dirs.insert({st.st_dev, st.st_ino}).second;
+    };
+
+    auto walk_dir = [&](const fs::path& root, bool recurse_all) {
+        std::vector<std::pair<fs::path, bool>> stack;
+        if (mark_dir_visited(root, true)) {
+            stack.emplace_back(root, recurse_all);
+        }
+        while (!stack.empty()) {
+            auto [cur, cur_recurse] = std::move(stack.back());
+            stack.pop_back();
+            std::error_code ec;
+            std::vector<std::pair<fs::path, bool>> subdirs;
+            for (const auto& entry : fs::directory_iterator(cur, fs::directory_options::skip_permission_denied, ec)) {
+                std::string name = entry.path().filename().string();
+                if (!include_hidden && !name.empty() && name[0] == '.') continue;
+                std::error_code st_ec;
+                auto status = entry.symlink_status(st_ec);
+                if (st_ec) continue;
+                if (fs::is_symlink(status)) {
+                    // Never follow symlinks during directory traversal (prevents symlink loops & escapes)
+                    continue;
+                }
+                if (fs::is_directory(status)) {
+                    bool is_app = is_macos_app_bundle_name(name);
+                    if (cur_recurse || is_app) {
+                        if (mark_dir_visited(entry.path(), false)) {
+                            // Inside a .app bundle, descend fully (e.g. Contents/MacOS/<binary>)
+                            subdirs.emplace_back(entry.path(), cur_recurse || is_app);
+                        }
+                    }
+                } else if (fs::is_regular_file(status)) {
+                    files.insert(fs::absolute(entry.path()).lexically_normal().string());
+                }
+            }
+            std::sort(subdirs.begin(), subdirs.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (auto it = subdirs.rbegin(); it != subdirs.rend(); ++it) {
+                stack.push_back(*it);
+            }
+        }
+    };
 
     for (const auto& p : paths) {
         std::error_code ec;
@@ -110,35 +187,11 @@ std::pair<std::vector<std::string>, std::vector<std::string>> collect_targets(
         if (fs::is_regular_file(p, ec)) {
             files.insert(fs::absolute(p).lexically_normal().string());
         } else if (fs::is_directory(p, ec)) {
-            if (recursive) {
-                std::vector<fs::path> stack = {fs::path(p)};
-                while (!stack.empty()) {
-                    fs::path cur = std::move(stack.back());
-                    stack.pop_back();
-                    std::vector<fs::path> subdirs;
-                    for (const auto& entry : fs::directory_iterator(cur, ec)) {
-                        std::string name = entry.path().filename().string();
-                        if (!include_hidden && !name.empty() && name[0] == '.') continue;
-                        if (entry.is_directory(ec)) {
-                            subdirs.push_back(entry.path());
-                        } else if (entry.is_regular_file(ec)) {
-                            files.insert(fs::absolute(entry.path()).lexically_normal().string());
-                        }
-                    }
-                    std::sort(subdirs.begin(), subdirs.end());
-                    for (auto it = subdirs.rbegin(); it != subdirs.rend(); ++it) {
-                        stack.push_back(*it);
-                    }
-                }
-            } else {
-                for (const auto& entry : fs::directory_iterator(p, ec)) {
-                    std::string name = entry.path().filename().string();
-                    if (!include_hidden && !name.empty() && name[0] == '.') continue;
-                    if (entry.is_regular_file(ec)) {
-                        files.insert(fs::absolute(entry.path()).lexically_normal().string());
-                    }
-                }
-            }
+            fs::path clean_p = fs::path(p).lexically_normal();
+            std::string dir_name = clean_p.filename().string();
+            if (dir_name.empty()) dir_name = clean_p.parent_path().filename().string();
+            bool is_app = is_macos_app_bundle_name(dir_name);
+            walk_dir(fs::path(p), recursive || is_app);
         } else {
             errors.push_back("Unsupported path type: " + p);
         }
