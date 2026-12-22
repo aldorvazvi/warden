@@ -1,5 +1,6 @@
 #include "core/common.hpp"
 #include "core/rules.hpp"
+#include "util/bencode.hpp"
 
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
@@ -132,6 +133,76 @@ private:
     uint64_t total_bits_ = 0;
 };
 
+// Portable FIPS 180-4 SHA-1 (used only for BitTorrent v1 infohash identification, never for integrity decisions)
+class PortableSha1 {
+public:
+    void update(const uint8_t* data, size_t len) {
+        total_bits_ += static_cast<uint64_t>(len) * 8ULL;
+        for (size_t i = 0; i < len; ++i) {
+            buf_[buf_len_++] = data[i];
+            if (buf_len_ == 64) {
+                compress(buf_);
+                buf_len_ = 0;
+            }
+        }
+    }
+
+    void final(uint8_t digest[20]) {
+        uint64_t bits = total_bits_;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0;
+        while (buf_len_ != 56) update(&zero, 1);
+        uint8_t len_be[8];
+        for (int i = 0; i < 8; ++i) len_be[i] = static_cast<uint8_t>((bits >> (56 - i * 8)) & 0xFFu);
+        update(len_be, 8);
+        for (int i = 0; i < 5; ++i) {
+            digest[i * 4 + 0] = static_cast<uint8_t>((h_[i] >> 24) & 0xFFu);
+            digest[i * 4 + 1] = static_cast<uint8_t>((h_[i] >> 16) & 0xFFu);
+            digest[i * 4 + 2] = static_cast<uint8_t>((h_[i] >> 8) & 0xFFu);
+            digest[i * 4 + 3] = static_cast<uint8_t>(h_[i] & 0xFFu);
+        }
+    }
+
+private:
+    static inline uint32_t rotl(uint32_t x, uint32_t n) { return (x << n) | (x >> (32 - n)); }
+
+    void compress(const uint8_t block[64]) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; ++i) w[i] = read_be32(block + i * 4);
+        for (int i = 16; i < 80; ++i) w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4];
+        for (int i = 0; i < 80; ++i) {
+            uint32_t f, k;
+            if (i < 20) {
+                f = (b & c) | ((~b) & d);
+                k = 0x5A827999u;
+            } else if (i < 40) {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1u;
+            } else if (i < 60) {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDCu;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6u;
+            }
+            uint32_t temp = rotl(a, 5) + f + e + k + w[i];
+            e = d;
+            d = c;
+            c = rotl(b, 30);
+            b = a;
+            a = temp;
+        }
+        h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d; h_[4] += e;
+    }
+
+    std::array<uint32_t, 5> h_{0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+    uint8_t buf_[64]{};
+    size_t buf_len_ = 0;
+    uint64_t total_bits_ = 0;
+};
+
 bool is_valid_utf8(const uint8_t* data, size_t len, std::vector<uint32_t>& codepoints) {
     codepoints.clear();
     size_t i = 0;
@@ -249,6 +320,27 @@ std::string sha256_hex_bytes(const uint8_t* data, size_t len) {
     uint8_t digest[32];
     sha.final(digest);
     return encode_hex(digest, sizeof(digest));
+}
+
+std::string sha1_hex_bytes(const uint8_t* data, size_t len) {
+    PortableSha1 sha;
+    if (data && len > 0) sha.update(data, len);
+    uint8_t digest[20];
+    sha.final(digest);
+    return encode_hex(digest, sizeof(digest));
+}
+
+std::vector<std::string> find_bidi_codepoints(std::string_view text) {
+    const auto& common = get_rules().common;
+    std::set<std::string> found;
+    for (uint32_t cp : decode_utf8_codepoints_lenient(text)) {
+        if (common.bidi_codepoints.count(cp)) {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "U+%04X", cp);
+            found.insert(buf);
+        }
+    }
+    return std::vector<std::string>(found.begin(), found.end());
 }
 
 FileHashStats compute_sha256_and_entropy(const std::string& path) {
@@ -424,6 +516,21 @@ std::string detect_magic(const ByteVec& header) {
         }
     }
 
+    // Detect BitTorrent metainfo (.torrent) via strict Bencode dictionary prefix validation
+    // (checked before the offset-1024 %PDF- scan and UTF-8 TEXT fallback so torrents with
+    // "%PDF-" in comments or pure-ASCII headers are still classified as TORRENT)
+    if (!header.empty() && header[0] == 'd') {
+        std::string first_key;
+        if (bencode_dict_prefix_valid(header.data(), header.size(), &first_key)) {
+            static const uint8_t kInfoDict[7] = {'4', ':', 'i', 'n', 'f', 'o', 'd'};
+            const auto& tor_keys = get_rules().torrent.top_level_keys;
+            if (tor_keys.count(first_key) ||
+                find_bytes(header.data(), header.size(), kInfoDict, sizeof(kInfoDict)) != std::string::npos) {
+                return "TORRENT";
+            }
+        }
+    }
+
     // Per ISO 32000-1, %PDF- header may appear anywhere within the first 1,024 bytes
     {
         static const uint8_t kPdfMagic[5] = {'%', 'P', 'D', 'F', '-'};
@@ -535,15 +642,7 @@ EntryFilenameRisks check_filename_risks(const std::string& filename) {
     EntryFilenameRisks risks;
 
     // 1. Unicode Bidi override spoofing (e.g. U+202E)
-    std::set<std::string> found_bidi;
-    for (uint32_t cp : decode_utf8_codepoints_lenient(base)) {
-        if (common.bidi_codepoints.count(cp)) {
-            char buf[16];
-            std::snprintf(buf, sizeof(buf), "U+%04X", cp);
-            found_bidi.insert(buf);
-        }
-    }
-    risks.bidi_codes.assign(found_bidi.begin(), found_bidi.end());
+    risks.bidi_codes = find_bidi_codepoints(base);
 
     // 2. Double extension executable disguise (e.g. book.pdf.command, book.pdf..command, song.mp3.app)
     std::string low = to_lower_ascii(base);

@@ -1,6 +1,7 @@
 #include "analyzers/tarball.hpp"
 #include "analyzers/epub_zip.hpp"
 #include "analyzers/pdf.hpp"
+#include "analyzers/torrent.hpp"
 #include "archive/tar.hpp"
 #include "core/common.hpp"
 #include "core/rules.hpp"
@@ -254,6 +255,12 @@ void inspect_tar_result(const TarReadResult& tr, const std::string& prefix,
             continue;
         }
 
+        if (inner_magic == "TORRENT" ||
+            (ext == ".torrent" && (inner_magic == "RAW_BINARY" || inner_magic == "TEXT"))) {
+            analyze_torrent_bytes(content, full_name, report, false);
+            continue;
+        }
+
         if (common.executable_types.count(inner_magic) && !common.executable_extensions.count(ext)) {
             disguised_execs.push_back(full_name + " (" + inner_magic + ")");
         } else if (!common.executable_extensions.count(ext)) {
@@ -406,6 +413,8 @@ void inspect_single_compressed_result(const CompressedReadResult& cr, const std:
         } else {
             analyze_tar_bytes(payload, pfx, report, depth + 1);
         }
+    } else if (inner_magic == "TORRENT") {
+        analyze_torrent_bytes(payload, pfx, report, false);
     } else if (inner_magic == "XML_HTML") {
         analyze_markup_bytes(payload, pfx, report, false);
     } else {

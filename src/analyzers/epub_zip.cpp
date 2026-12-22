@@ -2,6 +2,7 @@
 #include "analyzers/media.hpp"
 #include "analyzers/pdf.hpp"
 #include "analyzers/tarball.hpp"
+#include "analyzers/torrent.hpp"
 #include "archive/zip.hpp"
 #include "core/common.hpp"
 #include "core/rules.hpp"
@@ -643,6 +644,13 @@ ZipScanSummary scan_zip_object(
             } else {
                 analyze_tar_bytes(content, full_name, report, depth + 1);
             }
+            continue;
+        }
+
+        // 2d. Nested BitTorrent metainfo inspection
+        if (inner_magic == "TORRENT" ||
+            (ext == ".torrent" && (inner_magic == "RAW_BINARY" || inner_magic == "TEXT"))) {
+            analyze_torrent_bytes(content, full_name, report, false);
             continue;
         }
 

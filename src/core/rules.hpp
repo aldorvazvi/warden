@@ -99,6 +99,19 @@ struct LimitsRules {
     double tar_bomb_min_ratio = 100.0;
 };
 
+struct TorrentRules {
+    uint64_t max_file_bytes = 67108864;
+    size_t max_bencode_depth = 128;
+    size_t max_bencode_nodes = 1000000;
+    std::set<std::string> top_level_keys;
+    std::vector<std::string> tracker_schemes;           // lowercase, e.g. "udp://"
+    std::vector<std::string> web_seed_schemes;          // lowercase
+    std::set<std::string> risky_extensions;             // treated like executables inside torrents
+    std::set<std::string> shortcut_extensions;          // .url / .webloc style shortcuts
+    std::vector<std::string> metadata_script_markers;   // lowercase
+    std::vector<RegexRule> media_bait_name_patterns;    // torrent names that advertise media/documents
+};
+
 struct Rules {
     int schema_version = 1;
     CommonRules common;
@@ -106,6 +119,7 @@ struct Rules {
     EpubRules epub;
     MediaRules media;
     LimitsRules limits;
+    TorrentRules torrent;
 };
 
 Rules parse_rules_toml(std::string_view toml_text);

@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Planned (v1.1.0)
-- Static BitTorrent (`.torrent`) manifest analyzer (Bencode parser, v1/v2 support, path traversal / symlink / disguised executable detection).
+## [1.1.0] - 2026-12-21
+
+### Added
+- **Bounded Bencode Parser (`src/util/bencode.{hpp,cpp}`):** Strict, zero-dependency BEP 3 parser with configurable nesting depth and node-count limits (fail-closed against parser DoS bombs), raw-slice tracking for deterministic `infohash` computation, and anomaly reporting for duplicate keys, unsorted keys, and non-canonical integers/lengths.
+- **Static BitTorrent (`.torrent`) Analyzer (`src/analyzers/torrent.{hpp,cpp}`):**
+  - Supports BitTorrent v1 (BEP 3), v2 (BEP 52 `file tree` & `piece layers`), and hybrid manifests, both standalone and nested inside ZIP/TAR/compressed archives.
+  - Detects *Torrent Slip* path traversal across `info.name`, `info.files[].path`, `path.utf-8`, and v2 `file tree`; embedded NUL bytes; Unicode Bidi override spoofing; double-extension executable disguises (including `.lnk`, `.chm`, etc.); escaping BEP 47 symlinks; media-bait executable lures (`TORRENT_MEDIA_BAIT_EXEC`); internet shortcuts (`.url`, `.webloc`, `.inetloc`); duplicate `info`/dictionary keys; hybrid v1/v2 file-list divergence; piece length/count mismatches; trailing EOF payloads/polyglots; metadata XSS/script markers; and tracker/web-seed URL injection, dangerous schemes, or private/localhost IP SSRF targets.
+  - Emits structured `metadata.torrent` (`version`, `name`, `infohash_v1`, `infohash_v2`, `private`, `piece_length`, `file_count`, `total_bytes`, `trackers`, `web_seed_count`, `created_by`, `creation_date`, `comment`) and a `TORRENT_SUMMARY` `INFO` finding in verbose/JSON output.
+- **Declarative `[torrent]` Rules (`config/rules.toml`):** Configurable scan limits, top-level keys, allowed tracker/web-seed schemes, risky/shortcut extensions, metadata script markers, and media-bait release patterns, with backward compatibility for v1.0.0 custom rule files.
+- **Regression Tests:** Added 6 new test suites covering Bencode parsing, SHA-1 vectors, clean v1/v2/hybrid manifests, path/symlink/Bidi/NUL/double-extension attacks, media-bait lures, SSRF/URL injection/XSS/polyglots, parser bombs, nested archive `.torrent` files, and v1.0.0 rules compatibility (73/73 passing under Release and Debug ASan+UBSan).
 
 ## [1.0.0] - 2026-12-21
 
@@ -26,5 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Optional Online Reputation & Allowlist:** Opt-in SHA-256 hash lookups via VirusTotal v3 (`--vt`) and abuse.ch MalwareBazaar (`--mb`, `--online`) with automatic free-tier rate/quota tracking (`--quota`) and 7-day local cache, plus local SHA-256 allowlist management (`--allow`, `--unallow`, `--allowlist`).
 - **Declarative Rules & Verification:** Embedded `config/rules.toml` schema (overridable via `WARDEN_RULES_PATH`) and automated test suite (`warden_tests`) with optional ASan/UBSan support (`-DWARDEN_ENABLE_SANITIZERS=ON`).
 
-[Unreleased]: https://kim.taile1b534.ts.net/arvazvi/warden/compare/v1.0.0...HEAD
+[Unreleased]: https://kim.taile1b534.ts.net/arvazvi/warden/compare/v1.1.0...HEAD
+[1.1.0]: https://kim.taile1b534.ts.net/arvazvi/warden/compare/v1.0.0...v1.1.0
 [1.0.0]: https://kim.taile1b534.ts.net/arvazvi/warden/releases/tag/v1.0.0

@@ -18,6 +18,7 @@ struct FileHashStats {
 };
 
 std::string sha256_hex_bytes(const uint8_t* data, size_t len);
+std::string sha1_hex_bytes(const uint8_t* data, size_t len);
 FileHashStats compute_sha256_and_entropy(const std::string& path);
 std::string detect_magic(const ByteVec& header);
 std::string get_extension(const std::string& path);
@@ -29,6 +30,8 @@ struct EntryFilenameRisks {
 };
 
 EntryFilenameRisks check_filename_risks(const std::string& filename);
+// Sorted, de-duplicated "U+XXXX" labels of Unicode Bidi control characters found in arbitrary UTF-8 text.
+std::vector<std::string> find_bidi_codepoints(std::string_view text);
 void inspect_filename(const std::string& path, FileReport& report);
 void inspect_extension_vs_magic(FileReport& report);
 void inspect_macos_metadata(const std::string& path, FileReport& report);

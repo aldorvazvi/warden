@@ -3,6 +3,7 @@
 #include "analyzers/media.hpp"
 #include "analyzers/pdf.hpp"
 #include "analyzers/tarball.hpp"
+#include "analyzers/torrent.hpp"
 #include "core/common.hpp"
 #include "core/config.hpp"
 #include "core/rules.hpp"
@@ -58,6 +59,10 @@ FileReport scan_file(const std::string& path, const ScanOptions& opts) {
         analyze_tarball(abs_path, report);
     } else if (common.media_types.count(report.detected_type)) {
         analyze_media_or_image(abs_path, report);
+    } else if (report.detected_type == "TORRENT" ||
+               (report.extension == ".torrent" &&
+                (report.detected_type == "RAW_BINARY" || report.detected_type == "TEXT"))) {
+        analyze_torrent(abs_path, report);
     } else if (report.detected_type == "XML_HTML" || is_markup_ext) {
         analyze_markup_file(abs_path, report);
         markup_scanned = true;

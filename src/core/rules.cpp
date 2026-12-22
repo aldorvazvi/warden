@@ -133,6 +133,37 @@ MagicSignature parse_magic_signature(const TomlValue& entry) {
     return sig;
 }
 
+TorrentRules parse_torrent_rules(const TomlValue& t) {
+    check_allowed_keys(t, {
+        "max_file_bytes", "max_bencode_depth", "max_bencode_nodes", "top_level_keys",
+        "tracker_schemes", "web_seed_schemes", "risky_extensions", "shortcut_extensions",
+        "metadata_script_markers", "media_bait_name_patterns"
+    }, "torrent");
+
+    TorrentRules tr;
+    tr.max_file_bytes = req_nonneg_u64(t, "max_file_bytes", "torrent");
+    tr.max_bencode_depth = static_cast<size_t>(req_nonneg_u64(t, "max_bencode_depth", "torrent"));
+    tr.max_bencode_nodes = static_cast<size_t>(req_nonneg_u64(t, "max_bencode_nodes", "torrent"));
+    if (tr.max_bencode_depth == 0 || tr.max_bencode_depth > 1024) {
+        throw std::runtime_error("torrent.max_bencode_depth must be in range 1..1024");
+    }
+    if (tr.max_bencode_nodes == 0) {
+        throw std::runtime_error("torrent.max_bencode_nodes must be positive");
+    }
+    tr.top_level_keys = get_string_set(t, "top_level_keys", "torrent");
+    for (const auto& s : get_string_vec(t, "tracker_schemes", "torrent")) tr.tracker_schemes.push_back(to_lower_ascii(s));
+    for (const auto& s : get_string_vec(t, "web_seed_schemes", "torrent")) tr.web_seed_schemes.push_back(to_lower_ascii(s));
+    for (const auto& s : get_string_vec(t, "risky_extensions", "torrent")) tr.risky_extensions.insert(to_lower_ascii(s));
+    for (const auto& s : get_string_vec(t, "shortcut_extensions", "torrent")) tr.shortcut_extensions.insert(to_lower_ascii(s));
+    for (const auto& s : get_string_vec(t, "metadata_script_markers", "torrent")) {
+        tr.metadata_script_markers.push_back(to_lower_ascii(s));
+    }
+    for (const auto& item : req_field(t, "media_bait_name_patterns", "torrent").as_array()) {
+        tr.media_bait_name_patterns.push_back(compile_regex_rule(item, true));
+    }
+    return tr;
+}
+
 } // namespace
 
 bool MagicSignature::matches(const ByteVec& header) const {
@@ -169,7 +200,7 @@ bool MagicSignature::matches(const ByteVec& header) const {
 
 Rules parse_rules_toml(std::string_view toml_text) {
     TomlValue root = TomlValue::parse(toml_text);
-    check_allowed_keys(root, {"schema_version", "common", "pdf", "epub", "media", "limits"}, "root");
+    check_allowed_keys(root, {"schema_version", "common", "pdf", "epub", "media", "limits", "torrent"}, "root");
 
     Rules r;
     r.schema_version = static_cast<int>(req_field(root, "schema_version", "root").as_int());
@@ -308,6 +339,17 @@ Rules parse_rules_toml(std::string_view toml_text) {
     r.limits.tar_max_total_budget_bytes = req_nonneg_u64(lim, "tar_max_total_budget_bytes", "limits");
     r.limits.tar_bomb_min_uncomp_bytes = req_nonneg_u64(lim, "tar_bomb_min_uncomp_bytes", "limits");
     r.limits.tar_bomb_min_ratio = req_field(lim, "tar_bomb_min_ratio", "limits").as_float();
+
+    // [torrent] (added in v1.1.0; optional so v1.0.0 custom rule files keep loading —
+    // when absent, fall back to the embedded defaults)
+    if (const TomlValue* t = root.get("torrent")) {
+        r.torrent = parse_torrent_rules(*t);
+    } else {
+        TomlValue embedded = TomlValue::parse(kEmbeddedRulesToml);
+        const TomlValue* et_sec = embedded.get("torrent");
+        if (!et_sec) throw std::runtime_error("Embedded rules are missing the [torrent] section");
+        r.torrent = parse_torrent_rules(*et_sec);
+    }
 
     return r;
 }

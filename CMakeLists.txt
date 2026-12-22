@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(warden VERSION 1.0.0 LANGUAGES CXX)
+project(warden VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,6 +35,7 @@ add_library(warden_lib STATIC
     src/util/json.cpp
     src/util/toml.cpp
     src/util/regex.cpp
+    src/util/bencode.cpp
     src/archive/zip.cpp
     src/archive/tar.cpp
     src/core/models.cpp
@@ -49,6 +50,7 @@ add_library(warden_lib STATIC
     src/analyzers/epub_zip.cpp
     src/analyzers/tarball.cpp
     src/analyzers/media.cpp
+    src/analyzers/torrent.cpp
 )
 
 target_include_directories(warden_lib PUBLIC

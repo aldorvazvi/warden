@@ -280,7 +280,7 @@ void print_usage(std::ostream& os) {
 
 void print_help(std::ostream& os) {
     print_usage(os);
-    os << "\nDeterministic static forensic scanner for downloads (PDF, EPUB, ZIP/TAR, media, binaries).\n\n"
+    os << "\nDeterministic static forensic scanner for downloads (PDF, EPUB, ZIP/TAR, torrents, media, binaries).\n\n"
        << "Options:\n"
        << "  -h, --help                Show this help message and exit\n"
        << "  -v, --verbose             Show INFO findings, hashes, origin metadata, and VT URLs\n"
