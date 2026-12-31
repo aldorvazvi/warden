@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-31
+
 ### Changed
 - **Large PDF Support (`src/util/bytes.hpp`, `src/analyzers/pdf.{hpp,cpp}`, `src/core/sanitize.cpp`, `src/core/cli.cpp`):**
   - Added read-only RAII `MappedFile` (`mmap` + `MADV_SEQUENTIAL`) and zero-copy `trim_ascii_sv` so PDFs larger than 512 MiB (including multi-GB files) are scanned and trimmed (`--sanitize` fallback) without loading the entire file into heap memory.
@@ -43,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Optional Online Reputation & Allowlist:** Opt-in SHA-256 hash lookups via VirusTotal v3 (`--vt`) and abuse.ch MalwareBazaar (`--mb`, `--online`) with automatic free-tier rate/quota tracking (`--quota`) and 7-day local cache, plus local SHA-256 allowlist management (`--allow`, `--unallow`, `--allowlist`).
 - **Declarative Rules & Verification:** Embedded `config/rules.toml` schema (overridable via `WARDEN_RULES_PATH`) and automated test suite (`warden_tests`) with optional ASan/UBSan support (`-DWARDEN_ENABLE_SANITIZERS=ON`).
 
-[Unreleased]: https://kim.taile1b534.ts.net/arvazvi/warden/compare/v1.1.0...HEAD
+[Unreleased]: https://kim.taile1b534.ts.net/arvazvi/warden/compare/v1.1.1...HEAD
+[1.1.1]: https://kim.taile1b534.ts.net/arvazvi/warden/compare/v1.1.0...v1.1.1
 [1.1.0]: https://kim.taile1b534.ts.net/arvazvi/warden/compare/v1.0.0...v1.1.0
 [1.0.0]: https://kim.taile1b534.ts.net/arvazvi/warden/releases/tag/v1.0.0
