@@ -69,7 +69,11 @@ std::string format_size(uint64_t n) {
         std::snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(n) / 1024.0);
         return buf;
     }
-    std::snprintf(buf, sizeof(buf), "%.2f MB", static_cast<double>(n) / (1024.0 * 1024.0));
+    if (n < 1024ULL * 1024 * 1024) {
+        std::snprintf(buf, sizeof(buf), "%.2f MB", static_cast<double>(n) / (1024.0 * 1024.0));
+        return buf;
+    }
+    std::snprintf(buf, sizeof(buf), "%.2f GB", static_cast<double>(n) / (1024.0 * 1024.0 * 1024.0));
     return buf;
 }
 

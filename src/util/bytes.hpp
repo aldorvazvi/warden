@@ -4,12 +4,21 @@
 #include <cctype>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace warden {
 
@@ -81,12 +90,16 @@ inline std::string to_upper_ascii(std::string_view s) {
     return out;
 }
 
-inline std::string trim_ascii(std::string_view s) {
+inline std::string_view trim_ascii_sv(std::string_view s) {
     size_t start = 0;
     while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
     size_t end = s.size();
     while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
-    return std::string(s.substr(start, end - start));
+    return s.substr(start, end - start);
+}
+
+inline std::string trim_ascii(std::string_view s) {
+    return std::string(trim_ascii_sv(s));
 }
 
 inline bool add_overflows_u64(uint64_t a, uint64_t b) {
@@ -278,6 +291,124 @@ inline ByteVec read_file_bytes(const std::string& path, uint64_t max_bytes = kDe
     }
     return buf;
 }
+
+// Read-only memory-mapped view of a regular file (zero heap allocation for multi-GB files).
+class MappedFile {
+public:
+    MappedFile() = default;
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+
+    MappedFile(MappedFile&& other) noexcept
+        : data_(other.data_),
+          size_(other.size_),
+          mapped_(other.mapped_),
+          fallback_(std::move(other.fallback_)) {
+        other.data_ = nullptr;
+        other.size_ = 0;
+        other.mapped_ = false;
+    }
+
+    MappedFile& operator=(MappedFile&& other) noexcept {
+        if (this != &other) {
+            close_mapping();
+            data_ = other.data_;
+            size_ = other.size_;
+            mapped_ = other.mapped_;
+            fallback_ = std::move(other.fallback_);
+            other.data_ = nullptr;
+            other.size_ = 0;
+            other.mapped_ = false;
+        }
+        return *this;
+    }
+
+    ~MappedFile() { close_mapping(); }
+
+    static MappedFile open(const std::string& path) {
+        MappedFile mf;
+#if defined(__unix__) || defined(__APPLE__)
+        int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+        int fd = ::open(path.c_str(), flags);
+        if (fd < 0) {
+            throw std::runtime_error("Cannot open file: " + path);
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0) {
+            ::close(fd);
+            throw std::runtime_error("Cannot stat file: " + path);
+        }
+        if (!S_ISREG(st.st_mode)) {
+            ::close(fd);
+            throw std::runtime_error("Not a regular file: " + path);
+        }
+        if (st.st_size < 0) {
+            ::close(fd);
+            throw std::runtime_error("Invalid file size: " + path);
+        }
+        uint64_t usz = static_cast<uint64_t>(st.st_size);
+        if (usz == 0) {
+            ::close(fd);
+            return mf;
+        }
+        if (usz > std::numeric_limits<size_t>::max()) {
+            ::close(fd);
+            throw std::runtime_error("File exceeds virtual address space limit: " + path);
+        }
+        size_t len = static_cast<size_t>(usz);
+        void* ptr = ::mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (ptr != MAP_FAILED) {
+#ifdef MADV_SEQUENTIAL
+            (void)::madvise(ptr, len, MADV_SEQUENTIAL);
+#endif
+            mf.data_ = static_cast<const uint8_t*>(ptr);
+            mf.size_ = len;
+            mf.mapped_ = true;
+            return mf;
+        }
+        if (usz <= kDefaultMaxReadBytes) {
+            mf.fallback_ = read_file_bytes(path, kDefaultMaxReadBytes);
+            mf.data_ = mf.fallback_.data();
+            mf.size_ = mf.fallback_.size();
+            return mf;
+        }
+        throw std::runtime_error("Failed to memory-map file: " + path);
+#else
+        mf.fallback_ = read_file_bytes(path, kDefaultMaxReadBytes);
+        mf.data_ = mf.fallback_.data();
+        mf.size_ = mf.fallback_.size();
+        return mf;
+#endif
+    }
+
+    const uint8_t* data() const noexcept { return data_; }
+    size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+    std::string_view view() const noexcept {
+        return data_ ? std::string_view(reinterpret_cast<const char*>(data_), size_) : std::string_view{};
+    }
+
+private:
+    void close_mapping() noexcept {
+#if defined(__unix__) || defined(__APPLE__)
+        if (mapped_ && data_ != nullptr && size_ > 0) {
+            (void)::munmap(const_cast<uint8_t*>(data_), size_);
+        }
+#endif
+        data_ = nullptr;
+        size_ = 0;
+        mapped_ = false;
+    }
+
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+    bool mapped_ = false;
+    ByteVec fallback_;
+};
 
 inline void write_file_bytes(const std::string& path, const uint8_t* data, size_t len) {
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);

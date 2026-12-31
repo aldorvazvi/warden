@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Large PDF Support (`src/util/bytes.hpp`, `src/analyzers/pdf.{hpp,cpp}`, `src/core/sanitize.cpp`, `src/core/cli.cpp`):**
+  - Added read-only RAII `MappedFile` (`mmap` + `MADV_SEQUENTIAL`) and zero-copy `trim_ascii_sv` so PDFs larger than 512 MiB (including multi-GB files) are scanned and trimmed (`--sanitize` fallback) without loading the entire file into heap memory.
+  - Eliminated unnecessary full-stream copies during PDF direct-object parsing and trailing `%%EOF` inspection, added a strict $O(N)$ `string_view::find` fast-path for `trailer` scanning, and added GB size formatting in CLI output.
+
+### Fixed
+- **Embedded Executable Signature False Positives (`src/core/common.cpp`):** Validated structural binary headers for ELF, Mach-O (64-bit LE/BE, 32-bit LE), Mach-O Fat, and Java `.class` inside `scan_embedded_exec_signatures()` so random 4-byte collisions in large high-entropy streams (e.g. multi-GB linearized PDFs) no longer trigger false `RED` verdicts while real embedded binaries remain detected.
+- **Regression Tests:** Added tests covering >512 MiB sparse PDF scanning via `MappedFile` and embedded executable header validation (75/75 passing under Release and Debug ASan+UBSan).
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

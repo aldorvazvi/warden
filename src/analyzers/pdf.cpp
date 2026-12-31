@@ -665,6 +665,35 @@ size_t find_pdf_keyword_outside_strings(std::string_view sv, std::string_view kw
                                         bool skip_strings = true) {
     size_t end_lim = std::min(sv.size(), limit);
     size_t i = start;
+    if (!skip_strings) {
+        std::string_view sub = sv.substr(0, end_lim);
+        size_t line_floor = start;
+        while (i < end_lim) {
+            size_t cand = sub.find(kw, i);
+            if (cand == std::string_view::npos) return std::string_view::npos;
+            bool left_ok = (cand == 0) || (is_pdf_delim_or_ws(sv[cand - 1]) && sv[cand - 1] != '/');
+            bool right_ok = (cand + kw.size() == end_lim) || is_pdf_delim_or_ws(sv[cand + kw.size()]);
+            if (left_ok && right_ok) {
+                bool in_comment = false;
+                size_t b = cand;
+                while (b > line_floor && sv[b - 1] != '\n' && sv[b - 1] != '\r') {
+                    --b;
+                    if (sv[b] == '%') {
+                        in_comment = true;
+                        break;
+                    }
+                }
+                if (!in_comment) return cand;
+                // Skip the rest of the commented line so no byte is rescanned (strict O(N))
+                i = cand + kw.size();
+                while (i < end_lim && sv[i] != '\n' && sv[i] != '\r') ++i;
+                line_floor = i;
+                continue;
+            }
+            i = cand + 1;
+        }
+        return std::string_view::npos;
+    }
     while (i < end_lim) {
         char c = sv[i];
         if (c == '%') {
@@ -985,17 +1014,19 @@ std::vector<ParsedPdfObj> parse_pdf_direct_objects(std::string_view sv, bool& tr
                     size_t es = std::string_view::npos;
                     size_t post_endobj = n;
                     size_t post_resume = n;
-                    std::string hdr_norm = strip_pdf_literal_strings(decode_pdf_names(sv.substr(body_start, p - body_start)));
-                    RegexMatch lm;
-                    if (kDirectLenRe.search(hdr_norm, &lm)) {
-                        if (auto dlen = parse_size_safe(lm.group(hdr_norm, 1))) {
-                            if (range_in_bounds(payload_start, *dlen, n)) {
-                                size_t after_len = payload_start + *dlen;
-                                size_t ws = after_len;
-                                while (ws < n && ws - after_len < 16 && is_pdf_ws(sv[ws])) ++ws;
-                                if (ws + 9 <= n && sv.compare(ws, 9, "endstream") == 0 &&
-                                    check_post_endstream(ws, post_endobj, post_resume)) {
-                                    es = ws;
+                    if (p - body_start <= 1024ULL * 1024) {
+                        std::string hdr_norm = strip_pdf_literal_strings(decode_pdf_names(sv.substr(body_start, p - body_start)));
+                        RegexMatch lm;
+                        if (kDirectLenRe.search(hdr_norm, &lm)) {
+                            if (auto dlen = parse_size_safe(lm.group(hdr_norm, 1))) {
+                                if (range_in_bounds(payload_start, *dlen, n)) {
+                                    size_t after_len = payload_start + *dlen;
+                                    size_t ws = after_len;
+                                    while (ws < n && ws - after_len < 16 && is_pdf_ws(sv[ws])) ++ws;
+                                    if (ws + 9 <= n && sv.compare(ws, 9, "endstream") == 0 &&
+                                        check_post_endstream(ws, post_endobj, post_resume)) {
+                                        es = ws;
+                                    }
                                 }
                             }
                         }
@@ -1264,9 +1295,8 @@ std::vector<std::string_view> extract_trailer_dicts(std::string_view sv) {
 
 } // namespace
 
-void analyze_pdf_bytes(const ByteVec& data, FileReport& report, const std::string& context_prefix) {
+void analyze_pdf_view(std::string_view sv, FileReport& report, const std::string& context_prefix) {
     const auto& pdf_rules = get_rules().pdf;
-    std::string_view sv = bytes_to_sv(data);
     std::string pfx = context_prefix.empty() ? "" : (context_prefix + ": ");
 
     // 1. Header offset check
@@ -1276,7 +1306,7 @@ void analyze_pdf_bytes(const ByteVec& data, FileReport& report, const std::strin
         return;
     }
     if (hdr_pos > 0) {
-        auto lead_exec = scan_embedded_exec_signatures(data.data(), hdr_pos);
+        auto lead_exec = scan_embedded_exec_signatures(reinterpret_cast<const uint8_t*>(sv.data()), hdr_pos);
         if (!lead_exec.empty()) {
             std::vector<std::string> labels;
             for (const auto& [_, lbl] : lead_exec) labels.push_back(lbl);
@@ -1293,20 +1323,23 @@ void analyze_pdf_bytes(const ByteVec& data, FileReport& report, const std::strin
         }
     }
 
-    // 2. %%EOF and incremental updates check
-    std::vector<size_t> eof_positions;
+    // 2. %%EOF and incremental updates check (O(1) memory, zero-copy trailing check)
+    size_t eof_count = 0;
+    size_t first_eof = std::string_view::npos;
+    size_t last_eof = std::string_view::npos;
     size_t epos = 0;
     while ((epos = sv.find("%%EOF", epos)) != std::string_view::npos) {
-        eof_positions.push_back(epos);
+        if (eof_count == 0) first_eof = epos;
+        last_eof = epos;
+        ++eof_count;
         epos += 5;
     }
 
-    if (eof_positions.empty()) {
+    if (eof_count == 0) {
         report.add(Severity::WARN, "PDF_MISSING_EOF", pfx + "No %%EOF marker found");
     } else {
-        size_t last_eof = eof_positions.back();
         std::string_view trailing = sv.substr(last_eof + 5);
-        std::string stripped_trailing = trim_ascii(trailing);
+        std::string_view stripped_trailing = trim_ascii_sv(trailing);
         if (!stripped_trailing.empty()) {
             auto exec_hits = scan_embedded_exec_signatures(
                 reinterpret_cast<const uint8_t*>(trailing.data()), trailing.size());
@@ -1330,9 +1363,9 @@ void analyze_pdf_bytes(const ByteVec& data, FileReport& report, const std::strin
         }
 
         // Also scan content after the FIRST %%EOF (catches fake trailing %%EOF hiding appended execs)
-        if (eof_positions.size() > 1) {
-            size_t inc_count = eof_positions.size() - 1;
-            std::string_view inc_slice = sv.substr(eof_positions.front() + 5);
+        if (eof_count > 1) {
+            size_t inc_count = eof_count - 1;
+            std::string_view inc_slice = sv.substr(first_eof + 5);
             auto inc_exec_hits = scan_embedded_exec_signatures(
                 reinterpret_cast<const uint8_t*>(inc_slice.data()), inc_slice.size());
             if (!inc_exec_hits.empty()) {
@@ -1355,7 +1388,7 @@ void analyze_pdf_bytes(const ByteVec& data, FileReport& report, const std::strin
                     Severity::INFO,
                     "PDF_INCREMENTAL_UPDATES",
                     pfx + std::to_string(inc_count) + " incremental update(s) detected (" +
-                        std::to_string(eof_positions.size()) + " %%EOF markers)");
+                        std::to_string(eof_count) + " %%EOF markers)");
             }
         }
     }
@@ -1387,15 +1420,16 @@ void analyze_pdf_bytes(const ByteVec& data, FileReport& report, const std::strin
         if (it == latest_obj_by_order.end() || obj.file_offset >= it->second.first) {
             latest_obj_by_order[obj.onum] = {obj.file_offset, obj.header};
         }
-        std::string stripped = trim_ascii(obj.full_body);
-        if (is_all_ascii_digits(stripped) && stripped.size() <= 18) {
-            try {
-                int_objs[obj.onum] = std::stoll(stripped);
-            } catch (...) {
-            }
-        }
         if (obj.raw_stream.has_value()) {
             streams_info.push_back(StreamInfo{obj.onum, obj.file_offset, obj.header, *obj.raw_stream});
+        } else {
+            std::string_view stripped = trim_ascii_sv(obj.full_body);
+            if (is_all_ascii_digits(stripped) && stripped.size() <= 18) {
+                try {
+                    int_objs[obj.onum] = std::stoll(std::string(stripped));
+                } catch (...) {
+                }
+            }
         }
     }
 
@@ -1522,10 +1556,10 @@ void analyze_pdf_bytes(const ByteVec& data, FileReport& report, const std::strin
             auto oit = latest_obj_by_order.find(inner_num);
             if (oit == latest_obj_by_order.end() || sinfo.file_offset >= oit->second.first) {
                 latest_obj_by_order[inner_num] = {sinfo.file_offset, slice};
-                std::string stripped_inner = trim_ascii(slice);
+                std::string_view stripped_inner = trim_ascii_sv(slice);
                 if (is_all_ascii_digits(stripped_inner) && stripped_inner.size() <= 18) {
                     try {
-                        int_objs[inner_num] = std::stoll(stripped_inner);
+                        int_objs[inner_num] = std::stoll(std::string(stripped_inner));
                     } catch (...) {
                     }
                 }
@@ -1882,16 +1916,20 @@ void analyze_pdf_bytes(const ByteVec& data, FileReport& report, const std::strin
         meta["flate_decompressed"] = flate_ok;
         meta["objstm_count"] = objstm_count;
         meta["objstm_objects"] = static_cast<int64_t>(objstm_all_views.size());
-        meta["eof_markers"] = static_cast<int64_t>(eof_positions.size());
+        meta["eof_markers"] = static_cast<int64_t>(eof_count);
         meta["external_uri_count"] = static_cast<int64_t>(web_uris.size());
         meta["js_uri_count"] = static_cast<int64_t>(js_uris.size());
         report.metadata["pdf"] = std::move(meta);
     }
 }
 
+void analyze_pdf_bytes(const ByteVec& data, FileReport& report, const std::string& context_prefix) {
+    analyze_pdf_view(bytes_to_sv(data), report, context_prefix);
+}
+
 void analyze_pdf(const std::string& path, FileReport& report) {
-    ByteVec data = read_file_bytes(path);
-    analyze_pdf_bytes(data, report);
+    MappedFile mapped = MappedFile::open(path);
+    analyze_pdf_view(mapped.view(), report);
 }
 
 } // namespace warden

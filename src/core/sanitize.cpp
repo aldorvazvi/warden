@@ -1084,7 +1084,8 @@ mode_t resolve_sanitized_mode(const std::string& source_path) {
 }
 
 void write_bytes_atomic(const std::string& out_path, const uint8_t* data, size_t len,
-                        const std::string& source_path = "") {
+                        const std::string& source_path = "",
+                        const uint8_t* suffix = nullptr, size_t suffix_len = 0) {
     namespace fs = std::filesystem;
     fs::path dir = fs::path(out_path).parent_path();
     if (dir.empty()) dir = ".";
@@ -1098,17 +1099,22 @@ void write_bytes_atomic(const std::string& out_path, const uint8_t* data, size_t
     std::string tmp_path(buf.data());
     fchmod(fd, resolve_sanitized_mode(source_path));
 
-    size_t written = 0;
-    while (written < len) {
-        ssize_t n = write(fd, data + written, len - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            unlink(tmp_path.c_str());
-            throw std::runtime_error("Failed writing sanitized output: " + out_path);
+    auto write_all = [&](const uint8_t* ptr, size_t total) {
+        size_t written = 0;
+        while (written < total) {
+            size_t chunk = std::min<size_t>(total - written, 16ULL * 1024 * 1024);
+            ssize_t n = write(fd, ptr + written, chunk);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                close(fd);
+                unlink(tmp_path.c_str());
+                throw std::runtime_error("Failed writing sanitized output: " + out_path);
+            }
+            written += static_cast<size_t>(n);
         }
-        written += static_cast<size_t>(n);
-    }
+    };
+    write_all(data, len);
+    if (suffix && suffix_len > 0) write_all(suffix, suffix_len);
     (void)fsync(fd);
     if (close(fd) != 0) {
         unlink(tmp_path.c_str());
@@ -1527,14 +1533,14 @@ bool sanitize_pdf(const std::string& source_path, const std::string& out_path,
     }
 
     // Pure fallback: strip trailing data after last %%EOF (only when that is the sole issue or gs is absent)
-    ByteVec data = read_file_bytes(source_path);
+    MappedFile mapped = MappedFile::open(source_path);
     static const uint8_t kEof[5] = {'%', '%', 'E', 'O', 'F'};
-    size_t idx = rfind_bytes(data.data(), data.size(), kEof, 5);
-    if (idx != std::string::npos && data.size() > idx + 7) {
-        ByteVec cleaned(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(idx + 5));
-        cleaned.push_back('\n');
-        size_t trimmed = data.size() - cleaned.size();
-        write_bytes_atomic(out_path, cleaned, source_path);
+    size_t idx = rfind_bytes(mapped.data(), mapped.size(), kEof, 5);
+    if (idx != std::string::npos && mapped.size() > idx + 7) {
+        static const uint8_t kNl[1] = {'\n'};
+        size_t keep_len = idx + 5;
+        size_t trimmed = mapped.size() - (keep_len + 1);
+        write_bytes_atomic(out_path, mapped.data(), keep_len, source_path, kNl, 1);
         result.actions.push_back("Trimmed " + format_with_commas(static_cast<int64_t>(trimmed)) +
                                  " trailing bytes after last %%EOF");
         result.notes.push_back(

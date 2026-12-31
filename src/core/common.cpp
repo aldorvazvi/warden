@@ -768,6 +768,93 @@ void inspect_macos_metadata(const std::string& path, FileReport& report) {
 #endif
 }
 
+namespace {
+
+bool is_valid_macho_cputype(uint32_t cputype, bool expect_64, bool allow_both = false) {
+    uint32_t mask = cputype & 0xFF000000u;
+    uint32_t base = cputype & 0x00FFFFFFu;
+    bool base_ok = (base == 6 || base == 7 || base == 10 || base == 11 ||
+                    base == 12 || base == 14 || base == 15 || base == 18);
+    if (!base_ok) return false;
+    if (allow_both) {
+        return mask == 0u || mask == 0x01000000u || mask == 0x02000000u;
+    }
+    if (expect_64) {
+        return mask == 0x01000000u || mask == 0x02000000u;
+    }
+    return mask == 0u;
+}
+
+bool validate_elf_header(const uint8_t* p, size_t avail) {
+    if (avail < 24) return false;
+    uint8_t ei_class = p[4];
+    uint8_t ei_data = p[5];
+    uint8_t ei_version = p[6];
+    if ((ei_class != 1 && ei_class != 2) || (ei_data != 1 && ei_data != 2) || ei_version != 1) {
+        return false;
+    }
+    uint16_t e_type = (ei_data == 1) ? read_le16(p + 16) : read_be16(p + 16);
+    uint16_t e_machine = (ei_data == 1) ? read_le16(p + 18) : read_be16(p + 18);
+    uint32_t e_version = (ei_data == 1) ? read_le32(p + 20) : read_be32(p + 20);
+    return (e_type >= 1 && e_type <= 4) && (e_machine >= 1 && e_machine <= 300) && e_version == 1;
+}
+
+bool validate_macho_header(const uint8_t* p, size_t avail, bool is_64, bool is_be) {
+    size_t hdr_len = is_64 ? 32 : 28;
+    if (avail < hdr_len) return false;
+    auto rd32 = [&](size_t off) -> uint32_t {
+        return is_be ? read_be32(p + off) : read_le32(p + off);
+    };
+    uint32_t cputype = rd32(4);
+    uint32_t filetype = rd32(12);
+    uint32_t ncmds = rd32(16);
+    uint32_t sizeofcmds = rd32(20);
+    if (!is_valid_macho_cputype(cputype, is_64)) return false;
+    if (filetype < 1 || filetype > 12) return false;
+    if (ncmds > 4096 || sizeofcmds > 64ULL * 1024 * 1024) return false;
+    if (is_64 && rd32(28) != 0) return false;
+    return true;
+}
+
+bool validate_fat_or_java_header(const uint8_t* p, size_t avail) {
+    // 1. Mach-O Universal / Fat header (fat_header + first fat_arch = 28 bytes)
+    if (avail >= 28) {
+        uint32_t nfat_arch = read_be32(p + 4);
+        uint32_t first_cputype = read_be32(p + 8);
+        uint32_t first_align = read_be32(p + 24);
+        if (nfat_arch >= 1 && nfat_arch <= 32 &&
+            is_valid_macho_cputype(first_cputype, false, /*allow_both=*/true) &&
+            first_align <= 30) {
+            return true;
+        }
+    }
+    // 2. Java ClassFile header (magic + minor + major + constant_pool_count = 10 bytes)
+    if (avail >= 10) {
+        uint16_t minor = read_be16(p + 4);
+        uint16_t major = read_be16(p + 6);
+        uint16_t cp_count = read_be16(p + 8);
+        if ((minor == 0 || minor == 0xFFFFu || minor <= 3) &&
+            major >= 45 && major <= 72 && cp_count >= 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool validate_embedded_exec_match(const ByteVec& sig, const uint8_t* p, size_t avail) {
+    if (sig.size() == 4) {
+        uint32_t m = read_be32(sig.data());
+        if (m == 0x7F454C46u) return validate_elf_header(p, avail);
+        if (m == 0xCFFAEDFEu) return validate_macho_header(p, avail, /*is_64=*/true, /*is_be=*/false);
+        if (m == 0xFEEDFACFu) return validate_macho_header(p, avail, /*is_64=*/true, /*is_be=*/true);
+        if (m == 0xCEFAEDFEu) return validate_macho_header(p, avail, /*is_64=*/false, /*is_be=*/false);
+        if (m == 0xCAFEBABEu) return validate_fat_or_java_header(p, avail);
+    }
+    return true;
+}
+
+} // namespace
+
 std::vector<std::pair<size_t, std::string>> scan_embedded_exec_signatures(
     const uint8_t* data, size_t len, size_t start_offset) {
     std::vector<std::pair<size_t, std::string>> hits;
@@ -778,9 +865,13 @@ std::vector<std::pair<size_t, std::string>> scan_embedded_exec_signatures(
         if (sig.empty()) continue;
         size_t pos = find_bytes(data, len, sig.data(), sig.size(), start_offset);
         while (pos != std::string::npos) {
-            hits.emplace_back(pos, label);
-            if (hits.size() >= 20) return hits;
-            pos = find_bytes(data, len, sig.data(), sig.size(), pos + sig.size());
+            if (validate_embedded_exec_match(sig, data + pos, len - pos)) {
+                hits.emplace_back(pos, label);
+                if (hits.size() >= 20) return hits;
+                pos = find_bytes(data, len, sig.data(), sig.size(), pos + sig.size());
+            } else {
+                pos = find_bytes(data, len, sig.data(), sig.size(), pos + 1);
+            }
         }
     }
     return hits;

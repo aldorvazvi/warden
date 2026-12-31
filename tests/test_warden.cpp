@@ -132,6 +132,18 @@ void append_tar_entry(ByteVec& tar, const std::string& name, char typeflag,
     }
 }
 
+ByteVec make_valid_elf64_le_header() {
+    // Minimal 24-byte ELF64 little-endian x86_64 executable header
+    return {
+        0x7F, 'E', 'L', 'F', // e_ident[0..3]
+        2, 1, 1, 0,          // ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ELFOSABI_NONE
+        0, 0, 0, 0, 0, 0, 0, 0,
+        2, 0,                // e_type = ET_EXEC
+        62, 0,               // e_machine = EM_X86_64
+        1, 0, 0, 0,          // e_version = EV_CURRENT
+    };
+}
+
 void finish_tar(ByteVec& tar) {
     tar.insert(tar.end(), 1024, 0);
 }
@@ -415,8 +427,8 @@ void test_wav_clean_and_trailing_elf() {
 
     ByteVec evil_wav = clean_wav;
     evil_wav.insert(evil_wav.end(), 20, 0);
-    evil_wav.insert(evil_wav.end(), {0x7F, 'E', 'L', 'F'});
-    evil_wav.insert(evil_wav.end(), 16, 0);
+    ByteVec elf_hdr = make_valid_elf64_le_header();
+    evil_wav.insert(evil_wav.end(), elf_hdr.begin(), elf_hdr.end());
     auto r_bad = scan_file(env.write_file("evil.wav", evil_wav));
     CHECK_EQ(r_bad.verdict, Verdict::RED);
     CHECK(finding_codes(r_bad).count("WAV_TRAILING_EXEC") == 1);
@@ -2924,7 +2936,8 @@ void test_torrent_ssrf_url_injection_xss_and_trailing_polyglot() {
     CHECK(finding_codes(rtail_w).count("TORRENT_TRAILING_DATA") == 1);
 
     ByteVec tor_elf = ascii_to_bytes(tor_base);
-    tor_elf.insert(tor_elf.end(), {0x7F, 'E', 'L', 'F', 2, 1, 1, 0});
+    ByteVec elf_hdr = make_valid_elf64_le_header();
+    tor_elf.insert(tor_elf.end(), elf_hdr.begin(), elf_hdr.end());
     auto rtail_e = scan_file(env.write_file("tail_exec.torrent", tor_elf));
     CHECK_EQ(rtail_e.verdict, Verdict::RED);
     CHECK(finding_codes(rtail_e).count("TORRENT_TRAILING_EXEC") == 1);
@@ -2963,7 +2976,8 @@ void test_torrent_evasions_nested_archives_and_v1_rules_compat() {
 
     // 3. Corrupt .torrent with embedded ELF payload -> fail-closed RED
     ByteVec corrupt_elf = ascii_to_bytes("d4:info999:truncated");
-    corrupt_elf.insert(corrupt_elf.end(), {0x7F, 'E', 'L', 'F', 2, 1, 1, 0});
+    ByteVec elf_hdr = make_valid_elf64_le_header();
+    corrupt_elf.insert(corrupt_elf.end(), elf_hdr.begin(), elf_hdr.end());
     auto rcor = scan_file(env.write_file("corrupt.torrent", corrupt_elf));
     CHECK_EQ(rcor.verdict, Verdict::RED);
     auto cc = finding_codes(rcor);
@@ -3034,6 +3048,191 @@ void test_torrent_evasions_nested_archives_and_v1_rules_compat() {
     Rules compat = parse_rules_toml(v1_rules_text.substr(0, tor_pos));
     CHECK(compat.torrent.max_bencode_depth > 0);
     CHECK(compat.torrent.top_level_keys.count("info") == 1);
+}
+
+void test_large_pdf_over_512mib_mmap_and_commented_trailer() {
+    TempEnv env;
+
+    // 1. MappedFile handles empty files, normal files, and throws on missing paths
+    std::string empty_path = env.write_str("empty.bin", "");
+    MappedFile mf_empty = MappedFile::open(empty_path);
+    CHECK(mf_empty.empty());
+    CHECK_EQ(mf_empty.size(), size_t(0));
+    CHECK(mf_empty.view().empty());
+
+    bool threw_missing = false;
+    try {
+        (void)MappedFile::open((env.root / "does_not_exist.pdf").string());
+    } catch (const std::exception&) {
+        threw_missing = true;
+    }
+    CHECK(threw_missing);
+
+    // 2. Sparse >512 MiB clean PDF (exceeds kDefaultMaxReadBytes without allocating 520 MiB RAM or disk blocks)
+    const uint64_t kHugeStreamLen = kDefaultMaxReadBytes + (8ULL * 1024 * 1024); // 520 MiB
+    auto write_sparse_pdf = [&](const std::string& name, const std::string& tail_objects, std::string& out_path) -> bool {
+        out_path = (env.root / name).string();
+        std::string head =
+            "%PDF-1.7\n"
+            "1 0 obj\n"
+            "<< /Type /Catalog /Pages 2 0 R >>\n"
+            "endobj\n"
+            "2 0 obj\n"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>\n"
+            "endobj\n"
+            "3 0 obj\n"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\n"
+            "endobj\n"
+            "4 0 obj\n"
+            "<< /Type /XObject /Subtype /Image /Width 100 /Height 100 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Length " +
+            std::to_string(kHugeStreamLen) + " >>\nstream\n";
+        std::string tail =
+            "\nendstream\n"
+            "endobj\n" +
+            tail_objects +
+            "% xtrailer trailer << /Encrypt 99 0 R >>\n"
+            "trailer\n<< /Size 10 /Root 1 0 R >>\n"
+            "%%EOF\n";
+
+        int fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) return false;
+        bool ok = (::write(fd, head.data(), head.size()) == static_cast<ssize_t>(head.size()));
+        off_t tail_off = static_cast<off_t>(head.size() + kHugeStreamLen);
+        ok = ok && (::lseek(fd, tail_off, SEEK_SET) == tail_off);
+        ok = ok && (::write(fd, tail.data(), tail.size()) == static_cast<ssize_t>(tail.size()));
+        ::close(fd);
+        return ok;
+    };
+
+    std::string clean_big;
+    CHECK(write_sparse_pdf("big_clean.pdf", "", clean_big));
+    FileReport r_clean = scan_file(clean_big);
+    CHECK_EQ(r_clean.detected_type, std::string("PDF"));
+    CHECK(r_clean.size > kDefaultMaxReadBytes);
+    CHECK_EQ(r_clean.verdict, Verdict::GREEN);
+    // Commented '% xtrailer trailer << /Encrypt ... >>' must NOT trigger PDF_ENCRYPTED
+    CHECK(finding_codes(r_clean).count("PDF_ENCRYPTED") == 0);
+
+    // 3. Sparse >512 MiB malicious PDF with /JavaScript placed AFTER the 520 MiB stream
+    std::string evil_big;
+    CHECK(write_sparse_pdf(
+        "big_evil.pdf",
+        "5 0 obj\n<< /S /JavaScript /JS (app.alert(1)) >>\nendobj\n",
+        evil_big));
+    FileReport r_evil = scan_file(evil_big);
+    CHECK_EQ(r_evil.detected_type, std::string("PDF"));
+    CHECK(r_evil.size > kDefaultMaxReadBytes);
+    CHECK_EQ(r_evil.verdict, Verdict::RED);
+    CHECK(finding_codes(r_evil).count("PDF_JAVASCRIPT") == 1);
+}
+
+void test_embedded_exec_header_validation_eliminates_random_collisions() {
+    TempEnv env;
+
+    // 1. Random/garbage bytes after bare 4-byte magics must NOT trigger false positives
+    ByteVec noise;
+    auto append_bytes = [&](std::initializer_list<uint8_t> bs) {
+        noise.insert(noise.end(), bs.begin(), bs.end());
+    };
+    append_bytes({0xFE, 0xED, 0xFA, 0xCF, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+                  0x11, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02, 0x03, 0x04, 0x05,
+                  0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D}); // bogus Mach-O 64 BE
+    append_bytes({0xCE, 0xFA, 0xED, 0xFE, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+                  0x11, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02, 0x03, 0x04, 0x05,
+                  0x06, 0x07, 0x08, 0x09}); // bogus Mach-O 32 LE
+    append_bytes({0xCF, 0xFA, 0xED, 0xFE, 0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x00,
+                  0x99, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}); // bogus Mach-O 64 LE
+    append_bytes({0x7F, 'E', 'L', 'F', 0x99, 0x88, 0x77, 0x66, 0, 0, 0, 0, 0, 0, 0, 0,
+                  0xFF, 0xFF, 0xFF, 0xFF, 0x99, 0, 0, 0}); // bogus ELF
+    append_bytes({0xCA, 0xFE, 0xBA, 0xBE, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0,
+                  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}); // bogus CAFEBABE
+    CHECK(scan_embedded_exec_signatures(noise).empty());
+
+    // Linearized PDF (2 %%EOF markers) with image stream containing those random 4-byte magics -> GREEN
+    std::string lin_head =
+        "%PDF-1.7\n"
+        "1 0 obj\n<< /Linearized 1 >>\nendobj\n"
+        "%%EOF\n"
+        "2 0 obj\n<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /BitsPerComponent 8 "
+        "/ColorSpace /DeviceRGB /Length " + std::to_string(noise.size()) + " >>\nstream\n";
+    std::string lin_tail = "\nendstream\nendobj\ntrailer\n<< /Size 3 >>\n%%EOF\n";
+    ByteVec lin_pdf = ascii_to_bytes(lin_head);
+    lin_pdf.insert(lin_pdf.end(), noise.begin(), noise.end());
+    ByteVec lin_tail_b = ascii_to_bytes(lin_tail);
+    lin_pdf.insert(lin_pdf.end(), lin_tail_b.begin(), lin_tail_b.end());
+    auto r_lin_clean = scan_file(env.write_file("linearized_artbook.pdf", lin_pdf));
+    CHECK_EQ(r_lin_clean.verdict, Verdict::GREEN);
+
+    // 2. Valid executable headers MUST still be caught
+    // 2a. Valid Mach-O 64-bit LE (arm64, MH_EXECUTE)
+    ByteVec macho64_arm64 = {
+        0xCF, 0xFA, 0xED, 0xFE, // MH_MAGIC_64
+        0x0C, 0x00, 0x00, 0x01, // CPU_TYPE_ARM64 (0x0100000C)
+        0x00, 0x00, 0x00, 0x00, // cpusubtype
+        0x02, 0x00, 0x00, 0x00, // MH_EXECUTE
+        0x10, 0x00, 0x00, 0x00, // ncmds = 16
+        0x00, 0x08, 0x00, 0x00, // sizeofcmds = 2048
+        0x85, 0x00, 0x20, 0x00, // flags
+        0x00, 0x00, 0x00, 0x00, // reserved = 0
+    };
+    CHECK_EQ(scan_embedded_exec_signatures(macho64_arm64).size(), size_t(1));
+
+    // 2b. Valid Mach-O 64-bit BE (ppc64, MH_EXECUTE)
+    ByteVec macho64_be = {
+        0xFE, 0xED, 0xFA, 0xCF, // MH_CIGAM_64 / BE
+        0x01, 0x00, 0x00, 0x12, // CPU_TYPE_POWERPC64
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x02, // MH_EXECUTE
+        0x00, 0x00, 0x00, 0x08, // ncmds
+        0x00, 0x00, 0x04, 0x00, // sizeofcmds
+        0x00, 0x00, 0x00, 0x85, // flags
+        0x00, 0x00, 0x00, 0x00, // reserved
+    };
+    CHECK_EQ(scan_embedded_exec_signatures(macho64_be).size(), size_t(1));
+
+    // 2c. Valid Mach-O 32-bit LE (i386, MH_EXECUTE)
+    ByteVec macho32_le = {
+        0xCE, 0xFA, 0xED, 0xFE, // MH_MAGIC
+        0x07, 0x00, 0x00, 0x00, // CPU_TYPE_I386
+        0x03, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, // MH_EXECUTE
+        0x0C, 0x00, 0x00, 0x00, // ncmds
+        0x00, 0x04, 0x00, 0x00, // sizeofcmds
+        0x85, 0x00, 0x00, 0x00, // flags
+    };
+    CHECK_EQ(scan_embedded_exec_signatures(macho32_le).size(), size_t(1));
+
+    // 2d. Valid Mach-O Fat (Universal binary: 2 archs, arm64 first)
+    ByteVec macho_fat = {
+        0xCA, 0xFE, 0xBA, 0xBE, // FAT_MAGIC
+        0x00, 0x00, 0x00, 0x02, // nfat_arch = 2
+        0x01, 0x00, 0x00, 0x0C, // cputype = ARM64
+        0x00, 0x00, 0x00, 0x00, // cpusubtype
+        0x00, 0x00, 0x40, 0x00, // offset
+        0x00, 0x01, 0x00, 0x00, // size
+        0x00, 0x00, 0x00, 0x0E, // align = 14 (16 KiB)
+    };
+    CHECK_EQ(scan_embedded_exec_signatures(macho_fat).size(), size_t(1));
+
+    // 2e. Valid Java ClassFile (Java 17 = major 61)
+    ByteVec java_cls = {
+        0xCA, 0xFE, 0xBA, 0xBE, // magic
+        0x00, 0x00,             // minor = 0
+        0x00, 0x3D,             // major = 61 (Java 17)
+        0x00, 0x10,             // constant_pool_count = 16
+    };
+    CHECK_EQ(scan_embedded_exec_signatures(java_cls).size(), size_t(1));
+
+    // 2f. Valid ELF64 LE and real Mach-O hidden between %%EOF markers -> RED (PDF_TRAILING_EXEC)
+    CHECK_EQ(scan_embedded_exec_signatures(make_valid_elf64_le_header()).size(), size_t(1));
+    ByteVec evil_lin = ascii_to_bytes("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n");
+    evil_lin.insert(evil_lin.end(), macho64_arm64.begin(), macho64_arm64.end());
+    ByteVec fake_eof = ascii_to_bytes("\n%%EOF\n");
+    evil_lin.insert(evil_lin.end(), fake_eof.begin(), fake_eof.end());
+    auto r_lin_evil = scan_file(env.write_file("fake_eof_macho.pdf", evil_lin));
+    CHECK_EQ(r_lin_evil.verdict, Verdict::RED);
+    CHECK(finding_codes(r_lin_evil).count("PDF_TRAILING_EXEC") == 1);
 }
 
 } // namespace
@@ -3118,6 +3317,8 @@ int main() {
         {"test_torrent_media_bait_software_shortcuts_and_spoofed_exec", test_torrent_media_bait_software_shortcuts_and_spoofed_exec},
         {"test_torrent_ssrf_url_injection_xss_and_trailing_polyglot", test_torrent_ssrf_url_injection_xss_and_trailing_polyglot},
         {"test_torrent_evasions_nested_archives_and_v1_rules_compat", test_torrent_evasions_nested_archives_and_v1_rules_compat},
+        {"test_large_pdf_over_512mib_mmap_and_commented_trailer", test_large_pdf_over_512mib_mmap_and_commented_trailer},
+        {"test_embedded_exec_header_validation_eliminates_random_collisions", test_embedded_exec_header_validation_eliminates_random_collisions},
     };
 
     int passed = 0;
